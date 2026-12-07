@@ -337,6 +337,24 @@ class TeacherRectangleCoordinator:
         self._waiters: dict[str, asyncio.Future[tuple[int, int]]] = {}
         self._retry_handle: Optional[asyncio.TimerHandle] = None
         self._step_idx = 0
+        self._drain_file = os.environ.get("FOPD_RECT_DRAIN_FILE")
+        self._drain_mode: Optional[bool] = None
+
+    def _update_drain_mode(self) -> None:
+        if not self._drain_file:
+            return
+        full = self.core.num_unfinished_registered == 0
+        if full == self._drain_mode:
+            return
+        if full:
+            with open(self._drain_file, "w"):
+                pass
+        else:
+            try:
+                os.unlink(self._drain_file)
+            except FileNotFoundError:
+                pass
+        self._drain_mode = full
 
     def _cancel_retry_timer(self) -> None:
         if self._retry_handle is not None:
@@ -358,6 +376,7 @@ class TeacherRectangleCoordinator:
         self.core.reset_stats()
 
     def _pump(self) -> None:
+        self._update_drain_mode()
         self._cancel_retry_timer()
         now = time.monotonic()
         while True:
@@ -376,6 +395,7 @@ class TeacherRectangleCoordinator:
 
     def register_sequence(self, seq_id: str) -> None:
         self.core.register_sequence(seq_id)
+        self._update_drain_mode()
 
     def unregister_sequence(self, seq_id: str) -> None:
         fut = self._waiters.pop(seq_id, None)

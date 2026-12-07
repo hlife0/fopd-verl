@@ -343,6 +343,22 @@ def test_last_student_without_waiter_wakes_paced_coordinator():
     asyncio.run(run())
 
 
+def test_full_sm_drain_marker_tracks_student_lifecycle(monkeypatch, tmp_path):
+    marker = tmp_path / "drain"
+    monkeypatch.setenv("FOPD_RECT_DRAIN_FILE", str(marker))
+    actor, _ = _local_coordinator(rect_b=1, rect_t=64)
+    actor.register_sequence("a")
+    actor.register_sequence("b")
+    actor.update_candidate("a", 0, 40, True)
+    assert not marker.exists()
+    actor.update_candidate("b", 0, 40, True)
+    assert marker.exists()
+    actor.register_sequence("c")
+    assert not marker.exists()
+    actor.unregister_sequence("c")
+    assert marker.exists()
+
+
 @pytest.mark.parametrize("phase", ["queued", "hop", "final"])
 def test_rectangle_cancellation_releases_window(monkeypatch, phase):
     import asyncio

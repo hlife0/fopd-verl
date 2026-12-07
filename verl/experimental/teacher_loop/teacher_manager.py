@@ -425,6 +425,8 @@ class AsyncTeacherLLMServerManager:
                 "num_cached": None if extra is None else int(extra.get("num_cached_tokens") or 0),
                 "prefill_s": None if extra is None else extra.get("engine_prefill_s"),
                 "submit_ts": submit_ts,
+                "done_ts": time.time(),
+                "prompt_len": len(state.prompt_ids),
                 "student_done": bool(state.student_done),
                 "priority": int(priority),
                 "gate_wait_s": gate_wait_s,
