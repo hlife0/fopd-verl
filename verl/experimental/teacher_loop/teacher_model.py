@@ -18,6 +18,7 @@ import os
 
 from omegaconf import DictConfig, OmegaConf
 
+from verl.experimental.teacher_loop.teacher_rectangle import get_rect_config_from_env
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.ray_utils import auto_await
@@ -67,6 +68,17 @@ def _configure_teacher_follow_replicas(replicas, rollout_config, distillation_co
         vllm_ek["max_num_batched_tokens"] = step_tokens
     if not distillation_config.teacher_follow_async_scheduling:
         vllm_ek["async_scheduling"] = False
+    rect_cfg = get_rect_config_from_env()
+    if rect_cfg is not None:
+        vllm_ek["max_num_batched_tokens"] = int(
+            os.environ.get("FOPD_RECT_ENGINE_TOKENS") or (rect_cfg["rect_b"] * rect_cfg["rect_t"])
+        )
+        vllm_ek["async_scheduling"] = False
+        vllm_ek["scheduler_cls"] = "verl.experimental.teacher_loop.vllm_rect_scheduler.TeacherVllmRectangleScheduler"
+        for replica in replicas:
+            extra_env = getattr(replica, "extra_env_vars", None)
+            if isinstance(extra_env, dict):
+                extra_env["VERL_TEACHER_RECT_B"] = str(rect_cfg["rect_b"])
     if not raise_kv_floor:
         return
     current = float(vllm_ek.get("gpu_memory_utilization") or getattr(rollout_config, "gpu_memory_utilization", 0) or 0)

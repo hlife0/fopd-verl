@@ -496,6 +496,7 @@ class AgentLoopWorker:
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        teacher_rect_coordinator: ray.actor.ActorHandle = None,
     ):
         self.config = config
         self.llm_client = llm_client
@@ -522,6 +523,7 @@ class AgentLoopWorker:
             self.teacher_server_manager = AsyncTeacherLLMServerManager(
                 config=config,
                 teacher_client=teacher_client,
+                rect_coordinator=teacher_rect_coordinator,
             )
 
         # Load tools once per worker; each trajectory just reuses self.tools.
@@ -1230,7 +1232,27 @@ class AgentLoopManager:
 
     async def _init_agent_loop_workers(self):
         self.agent_loop_workers = []
+        self.teacher_rect_coordinator = None
         num_workers = self.rollout_config.agent.num_workers
+
+        if is_distillation_enabled(self.config.distillation) and self.config.distillation.teacher_follow:
+            from verl.experimental.teacher_loop.teacher_rectangle import (
+                TeacherRectangleCoordinator,
+                get_rect_config_from_env,
+            )
+
+            pp_size = 1
+            teacher_models = getattr(self.config.distillation, "teacher_models", None) or {}
+            if teacher_models:
+                pp_size = max(
+                    int(getattr(getattr(tm, "inference", None), "pipeline_model_parallel_size", 1) or 1)
+                    for tm in teacher_models.values()
+                )
+            rect_cfg = get_rect_config_from_env(default_pp_size=pp_size)
+            if rect_cfg is not None:
+                self.teacher_rect_coordinator = TeacherRectangleCoordinator.options(
+                    name=f"teacher_rect_coord_{uuid4().hex[:8]}"
+                ).remote(**rect_cfg, trace_dir=os.environ.get("FOPD_SAMPLE_TRACE_DIR"))
 
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
         for i in range(num_workers):
@@ -1247,6 +1269,11 @@ class AgentLoopManager:
                     self.llm_client,
                     self.teacher_client,
                     self.reward_loop_worker_handles,
+                    **(
+                        {"teacher_rect_coordinator": self.teacher_rect_coordinator}
+                        if self.teacher_rect_coordinator is not None
+                        else {}
+                    ),
                 )
             )
 

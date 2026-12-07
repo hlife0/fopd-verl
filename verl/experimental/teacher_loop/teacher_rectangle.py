@@ -1,0 +1,402 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Rectangle-based greedy Teacher follow coordinator.
+
+Implements the MVP rectangle budget ``A = (B, T)`` with two-tier greedy filling
+(``student_done`` first, then largest aligned ``pending_tokens`` first) and a
+pipeline concurrency window ``W`` matched to PP depth.
+
+The client window holds B * W sequences: incomplete rectangles use only their
+actual width because vLLM can repack requests into different engine batches.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import ray
+
+from verl.experimental.teacher_loop.teacher_follow import FOLLOW_KV_BLOCK_SIZE, follow_submit_len
+
+
+def get_rect_config_from_env(default_pp_size: int = 1) -> Optional[dict[str, Any]]:
+    """Read rectangle scheduler settings from environment variables.
+
+    Returns ``None`` unless both ``FOPD_RECT_B`` and ``FOPD_RECT_T`` are positive.
+    """
+    rect_b = int(os.environ.get("FOPD_RECT_B") or 0)
+    rect_t = int(os.environ.get("FOPD_RECT_T") or 0)
+    if rect_b <= 0 or rect_t <= 0:
+        return None
+    window = int(os.environ.get("FOPD_RECT_WINDOW") or 0)
+    if window <= 0:
+        window = max(int(default_pp_size), 1)
+    if rect_t < FOLLOW_KV_BLOCK_SIZE + 1:
+        raise ValueError("FOPD_RECT_T must be at least 17 to preserve KV block alignment")
+    min_batch_tokens = int(os.environ.get("FOPD_RECT_MIN_BATCH_TOKENS") or 256)
+    max_wait_ms = float(os.environ.get("FOPD_RECT_MAX_WAIT_MS") or 20.0)
+    return {
+        "rect_b": rect_b,
+        "rect_t": rect_t,
+        "window": window,
+        "min_batch_tokens": min_batch_tokens,
+        "max_wait_s": max_wait_ms / 1000.0,
+    }
+
+
+def follow_submit_len_rect(
+    seq_len: int,
+    student_done: bool,
+    scored_seq_len: int,
+    rect_t: int,
+    block_size: int = FOLLOW_KV_BLOCK_SIZE,
+) -> int:
+    """Compute next prefix length to send to Teacher, capped to at most ``rect_t`` new tokens.
+
+    Preserves the ``16k + 1`` KV block boundary alignment of ``follow_submit_len``
+    for any intermediate hop (including long finished sequences sliced by ``rect_t``).
+    """
+    if seq_len <= scored_seq_len:
+        return 0
+    if rect_t <= 0:
+        return follow_submit_len(seq_len, student_done, scored_seq_len, block_size)
+    if student_done:
+        if seq_len - scored_seq_len <= rect_t:
+            return seq_len
+        capped = scored_seq_len + rect_t
+        blocks = (capped - 1) // block_size * block_size
+        if blocks > 0 and blocks + 1 > scored_seq_len:
+            return blocks + 1
+        return seq_len
+    capped = min(seq_len, scored_seq_len + rect_t)
+    return follow_submit_len(capped, False, scored_seq_len, block_size)
+
+
+@dataclass
+class _Candidate:
+    seq_id: str
+    scored_seq_len: int
+    seq_len: int
+    student_done: bool
+    enqueue_ts: float
+
+
+class RectangleQueueCore:
+    """Pure-Python deterministic state machine for ``(B, T)`` greedy rectangle scheduling."""
+
+    def __init__(
+        self,
+        rect_b: int,
+        rect_t: int,
+        window: int = 4,
+        min_batch_tokens: int = 256,
+        max_wait_s: float = 0.02,
+    ):
+        self.rect_b = max(int(rect_b), 1)
+        self.rect_t = max(int(rect_t), 1)
+        self.window = max(int(window), 1)
+        self.min_batch_tokens = max(0, int(min_batch_tokens))
+        self.max_wait_s = max(0.0, float(max_wait_s))
+
+        self.registered: dict[str, bool] = {}  # seq_id -> student_done
+        self.waiting: dict[str, _Candidate] = {}
+        self.in_flight_batches: dict[int, set[str]] = {}
+        self._next_batch_id = 1
+        self.reset_stats()
+
+    def reset_stats(self) -> None:
+        self.batches_dispatched = 0
+        self.reqs_dispatched = 0
+        self.tokens_dispatched = 0
+        self.done_batches = 0
+        self.fill_batches = 0
+        self.timeout_batches = 0
+
+    @property
+    def num_unfinished_registered(self) -> int:
+        return sum(1 for done in self.registered.values() if not done)
+
+    def register_sequence(self, seq_id: str) -> None:
+        self.registered.setdefault(seq_id, False)
+
+    def mark_sequence_done(self, seq_id: str) -> None:
+        self.registered[seq_id] = True
+
+    def unregister_sequence(self, seq_id: str) -> None:
+        self.registered.pop(seq_id, None)
+        self.waiting.pop(seq_id, None)
+        for batch_id in list(self.in_flight_batches):
+            members = self.in_flight_batches[batch_id]
+            if seq_id in members:
+                members.discard(seq_id)
+                if not members:
+                    del self.in_flight_batches[batch_id]
+
+    def upsert_candidate(
+        self,
+        seq_id: str,
+        scored_seq_len: int,
+        seq_len: int,
+        student_done: bool,
+        now: float,
+    ) -> None:
+        if student_done:
+            self.mark_sequence_done(seq_id)
+        else:
+            self.register_sequence(seq_id)
+        prev = self.waiting.get(seq_id)
+        enqueue_ts = prev.enqueue_ts if prev is not None else float(now)
+        self.waiting[seq_id] = _Candidate(
+            seq_id=seq_id,
+            scored_seq_len=int(scored_seq_len),
+            seq_len=int(seq_len),
+            student_done=bool(student_done),
+            enqueue_ts=enqueue_ts,
+        )
+
+    def remove_candidate(self, seq_id: str) -> None:
+        self.waiting.pop(seq_id, None)
+
+    def select_next_batch(self, now: float) -> tuple[Optional[int], list[tuple[str, int]], Optional[float]]:
+        """Greedily pick up to ``rect_b`` sequences if window and fill/timeout conditions allow.
+
+        Returns ``(batch_id, [(seq_id, submit_len), ...], retry_after_s)``.
+        """
+        valid: list[tuple[_Candidate, int, int]] = []
+        for cand in self.waiting.values():
+            submit_len = follow_submit_len_rect(cand.seq_len, cand.student_done, cand.scored_seq_len, self.rect_t)
+            new_tokens = submit_len - cand.scored_seq_len
+            if new_tokens > 0:
+                valid.append((cand, submit_len, new_tokens))
+        if not valid:
+            return None, [], None
+
+        has_done = any(cand.student_done for cand, _, _ in valid)
+        # The engine may repack partially filled client dispatches. Charge the
+        # actual sequences against B * W, otherwise W singleton dispatches use
+        # the entire window and can collapse PP into just one engine batch.
+        available_slots = self.rect_b * self.window - sum(len(v) for v in self.in_flight_batches.values())
+        if available_slots <= 0:
+            return None, [], None
+
+        def _sort_key(item: tuple[_Candidate, int, int]):
+            cand, _, new_tokens = item
+            if cand.student_done:
+                return (0, cand.enqueue_ts, -new_tokens)
+            # Rank by the entire aligned backlog, before the rectangle's T cap.
+            pending_end = follow_submit_len(cand.seq_len, False, cand.scored_seq_len)
+            return (1, -(pending_end - cand.scored_seq_len), cand.enqueue_ts)
+
+        valid.sort(key=_sort_key)
+        top_b = valid[: min(self.rect_b, available_slots)]
+
+        effective_b = max(1, min(self.rect_b, max(self.num_unfinished_registered, len(top_b))))
+        target_tokens = min(self.min_batch_tokens, effective_b * self.rect_t)
+        batch_tokens = sum(nt for _, _, nt in top_b)
+        oldest_wait = max(max(0.0, float(now) - cand.enqueue_ts) for cand, _, _ in top_b)
+
+        full_width_ready = len(top_b) >= effective_b and all(
+            nt >= max(1, self.rect_t - FOLLOW_KV_BLOCK_SIZE) for _, _, nt in top_b
+        )
+        timed_out = oldest_wait >= self.max_wait_s
+        filled = batch_tokens >= target_tokens or full_width_ready
+
+        if not (has_done or filled or timed_out):
+            return None, [], max(0.005, self.max_wait_s - oldest_wait)
+
+        batch_id = self._next_batch_id
+        self._next_batch_id += 1
+        chosen: list[tuple[str, int]] = []
+        members: set[str] = set()
+        for cand, submit_len, _ in top_b:
+            self.waiting.pop(cand.seq_id, None)
+            chosen.append((cand.seq_id, submit_len))
+            members.add(cand.seq_id)
+        self.in_flight_batches[batch_id] = members
+
+        self.batches_dispatched += 1
+        self.reqs_dispatched += len(chosen)
+        self.tokens_dispatched += batch_tokens
+        if has_done:
+            self.done_batches += 1
+        elif filled:
+            self.fill_batches += 1
+        else:
+            self.timeout_batches += 1
+        return batch_id, chosen, None
+
+    def release_slot(self, batch_id: int, seq_id: str) -> bool:
+        """Release one sequence's slot in ``batch_id``. Returns True if the batch is now empty."""
+        members = self.in_flight_batches.get(batch_id)
+        if members is None:
+            return False
+        members.discard(seq_id)
+        if not members:
+            del self.in_flight_batches[batch_id]
+            return True
+        return False
+
+    def stats_snapshot(self) -> dict[str, Any]:
+        avg_b = self.reqs_dispatched / self.batches_dispatched if self.batches_dispatched else 0.0
+        avg_t = self.tokens_dispatched / self.reqs_dispatched if self.reqs_dispatched else 0.0
+        return {
+            "rect_b": self.rect_b,
+            "rect_t": self.rect_t,
+            "window": self.window,
+            "min_batch_tokens": self.min_batch_tokens,
+            "max_wait_s": self.max_wait_s,
+            "batches_dispatched": self.batches_dispatched,
+            "reqs_dispatched": self.reqs_dispatched,
+            "tokens_dispatched": self.tokens_dispatched,
+            "avg_b_eff": round(avg_b, 3),
+            "avg_t_eff": round(avg_t, 3),
+            "done_batches": self.done_batches,
+            "fill_batches": self.fill_batches,
+            "timeout_batches": self.timeout_batches,
+            "in_flight_batches": len(self.in_flight_batches),
+            "in_flight_sequences": sum(len(v) for v in self.in_flight_batches.values()),
+            "waiting_seqs": len(self.waiting),
+        }
+
+
+@ray.remote
+class TeacherRectangleCoordinator:
+    """Async Ray actor coordinating ``(B, T)`` Teacher follow batches across AgentLoop workers."""
+
+    def __init__(
+        self,
+        rect_b: int,
+        rect_t: int,
+        window: int = 4,
+        min_batch_tokens: int = 256,
+        max_wait_s: float = 0.02,
+        trace_dir: Optional[str] = None,
+    ):
+        self.core = RectangleQueueCore(
+            rect_b=rect_b,
+            rect_t=rect_t,
+            window=window,
+            min_batch_tokens=min_batch_tokens,
+            max_wait_s=max_wait_s,
+        )
+        self.trace_dir = trace_dir
+        self._waiters: dict[str, asyncio.Future[tuple[int, int]]] = {}
+        self._retry_handle: Optional[asyncio.TimerHandle] = None
+        self._step_idx = 0
+
+    def _cancel_retry_timer(self) -> None:
+        if self._retry_handle is not None:
+            self._retry_handle.cancel()
+            self._retry_handle = None
+
+    def _flush_step_stats_if_idle(self) -> None:
+        if self.core.registered or self.core.batches_dispatched == 0:
+            return
+        self._step_idx += 1
+        snap = self.core.stats_snapshot()
+        snap["step_idx"] = self._step_idx
+        snap["ts"] = time.time()
+        if self.trace_dir:
+            os.makedirs(self.trace_dir, exist_ok=True)
+            path = os.path.join(self.trace_dir, "rect_scheduler_stats.jsonl")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(snap) + "\n")
+        self.core.reset_stats()
+
+    def _pump(self) -> None:
+        self._cancel_retry_timer()
+        now = time.monotonic()
+        while True:
+            batch_id, chosen, retry_after = self.core.select_next_batch(now)
+            if batch_id is None:
+                if retry_after is not None:
+                    loop = asyncio.get_running_loop()
+                    self._retry_handle = loop.call_later(retry_after, self._pump)
+                return
+            for seq_id, submit_len in chosen:
+                fut = self._waiters.pop(seq_id, None)
+                if fut is None or fut.done():
+                    self.core.release_slot(batch_id, seq_id)
+                else:
+                    fut.set_result((batch_id, submit_len))
+
+    def register_sequence(self, seq_id: str) -> None:
+        self.core.register_sequence(seq_id)
+
+    def unregister_sequence(self, seq_id: str) -> None:
+        fut = self._waiters.pop(seq_id, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        self.core.unregister_sequence(seq_id)
+        self._pump()
+        self._flush_step_stats_if_idle()
+
+    def update_candidate(
+        self,
+        seq_id: str,
+        scored_seq_len: int,
+        seq_len: int,
+        student_done: bool,
+    ) -> None:
+        if seq_id not in self._waiters:
+            if student_done:
+                self.core.mark_sequence_done(seq_id)
+            return
+        self.core.upsert_candidate(seq_id, scored_seq_len, seq_len, student_done, time.monotonic())
+        self._pump()
+
+    async def acquire_slot(
+        self,
+        seq_id: str,
+        scored_seq_len: int,
+        seq_len: int,
+        student_done: bool,
+    ) -> tuple[int, int]:
+        prev = self._waiters.pop(seq_id, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[int, int]] = loop.create_future()
+        self._waiters[seq_id] = fut
+        self.core.upsert_candidate(seq_id, scored_seq_len, seq_len, student_done, time.monotonic())
+        self._pump()
+        try:
+            return await fut
+        except BaseException:
+            if self._waiters.get(seq_id) is fut:
+                self._waiters.pop(seq_id, None)
+            if fut.done() and not fut.cancelled():
+                batch_id, _ = fut.result()
+                self.core.release_slot(batch_id, seq_id)
+            else:
+                self.core.remove_candidate(seq_id)
+            self._pump()
+            raise
+
+    def cancel_or_release(self, seq_id: str, batch_id: Optional[int] = None) -> None:
+        fut = self._waiters.pop(seq_id, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        self.core.remove_candidate(seq_id)
+        if batch_id is not None:
+            self.core.release_slot(int(batch_id), seq_id)
+        self._pump()
+
+    def get_stats(self) -> dict[str, Any]:
+        return self.core.stats_snapshot()

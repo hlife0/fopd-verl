@@ -24,6 +24,7 @@ from omegaconf import DictConfig
 from torch.nn import functional as F
 
 from verl.experimental.teacher_loop.teacher_follow import (
+    FOLLOW_KV_BLOCK_SIZE,
     FollowMidGate,
     StudentTokenState,
     TeacherFollowAccumulator,
@@ -33,9 +34,9 @@ from verl.experimental.teacher_loop.teacher_follow import (
     copy_teacher_engine_timings,
     follow_request_priority,
     follow_submit_len,
-    should_submit_follow,
     unpack_teacher_extract,
 )
+from verl.experimental.teacher_loop.teacher_rectangle import follow_submit_len_rect, get_rect_config_from_env
 from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config import (
     DistillationConfig,
@@ -63,6 +64,16 @@ async def _wait_for_follow_progress(state: StudentTokenState, scored_seq_len: in
     """Recheck follow eligibility after clearing stale notifications, then wait if needed."""
     state.event.clear()
     if follow_submit_len(len(state.snapshot()), state.student_done, scored_seq_len) > scored_seq_len:
+        return
+    if state.student_done:
+        return
+    await state.event.wait()
+
+
+async def _wait_for_follow_progress_rect(state: StudentTokenState, scored_seq_len: int, rect_t: int) -> None:
+    """Recheck rectangle-follow eligibility after clearing stale notifications, then wait if needed."""
+    state.event.clear()
+    if follow_submit_len_rect(len(state.snapshot()), state.student_done, scored_seq_len, rect_t) > scored_seq_len:
         return
     if state.student_done:
         return
@@ -165,6 +176,7 @@ class AsyncTeacherLLMServerManager:
         self,
         config: DictConfig,
         teacher_client: dict[str, LLMServerClient],
+        rect_coordinator: Any = None,
     ):
         self.distillation_config: DistillationConfig = omega_conf_to_dataclass(config.distillation)
         self.distillation_loss_config: DistillationLossConfig = self.distillation_config.distillation_loss
@@ -179,6 +191,7 @@ class AsyncTeacherLLMServerManager:
             )
         self.teacher_client: dict[str, LLMServerClient] = teacher_client
         self.follow_mid_gate = _make_follow_mid_gate(self.distillation_config, config)
+        self.rect_coordinator = rect_coordinator
 
     def _resolve_teacher_key(self, routing_key: Optional[str]) -> str:
         if len(self.teacher_model_configs) == 1:
@@ -203,6 +216,7 @@ class AsyncTeacherLLMServerManager:
         request_id: str,
         follow: bool,
         need_decode_topk: bool = False,
+        skip_prefix_cache: bool = False,
         multi_modal_data: Optional[dict[str, Any]] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         routing_key: Optional[str] = None,
@@ -218,6 +232,8 @@ class AsyncTeacherLLMServerManager:
             follow=follow,
             need_decode_topk=need_decode_topk,
         )
+        if skip_prefix_cache:
+            sampling_params["skip_reading_prefix_cache"] = True
         teacher_output = await client.generate(
             request_id=request_id,
             prompt_ids=sequence_ids,
@@ -344,12 +360,14 @@ class AsyncTeacherLLMServerManager:
         routing_key: Optional[str],
         state: StudentTokenState,
         priority: int,
+        skip_prefix_cache: bool = False,
     ) -> dict:
         """Submit one follow request."""
         return await self._teacher_forward(
             payload,
             request_id=request_id,
             follow=True,
+            skip_prefix_cache=skip_prefix_cache,
             multi_modal_data=state.multi_modal_data,
             mm_processor_kwargs=state.mm_processor_kwargs,
             routing_key=routing_key,
@@ -385,7 +403,17 @@ class AsyncTeacherLLMServerManager:
         gate = self.follow_mid_gate
         gate_wait_since = None
 
-        def _record(seq_len, payload_len, scored_before, extra, submit_ts, priority, gate_wait_s, extra_calls):
+        def _record(
+            seq_len,
+            payload_len,
+            scored_before,
+            extra,
+            submit_ts,
+            priority,
+            gate_wait_s,
+            extra_calls,
+            rect_batch_id=None,
+        ):
             nonlocal num_requests, last_cached, last_prefill_s, first_prefill_s, extra_out
             # extra is None for a mid hop dropped because the final request overtook it.
             num_requests += 1 + extra_calls
@@ -403,6 +431,8 @@ class AsyncTeacherLLMServerManager:
                 "overtaken": extra is None,
                 "hole_fills": int(extra_calls),
             }
+            if rect_batch_id is not None:
+                row["rect_batch_id"] = int(rect_batch_id)
             request_log.append(row)
             _follow_cache_log = os.environ.get("FOPD_FOLLOW_CACHE_LOG")
             if _follow_cache_log:
@@ -417,89 +447,315 @@ class AsyncTeacherLLMServerManager:
             extra_out = extra
             copy_teacher_engine_timings(extra_out, extra)
 
-        while True:
-            seq = state.snapshot()
-            student_done = state.student_done
-            submit_len = follow_submit_len(len(seq), student_done, acc.scored_seq_len)
-            if submit_len > acc.scored_seq_len:
-                gate_cost = 0
-                if gate is not None and not student_done:
-                    if not gate.try_acquire(submit_len - acc.scored_seq_len):
-                        # Wait for a slot; the Student finishing sends the final request right away.
-                        if gate_wait_since is None:
-                            gate_wait_since = time.time()
-                        state.event.clear()
-                        if not state.student_done:
-                            await gate.wait_release_or(state.event)
-                        continue
-                    gate_cost = submit_len - acc.scored_seq_len
-                priority = follow_request_priority(student_done, prioritize_done)
-                if teacher_start_ts is None:
-                    teacher_start_ts = time.time()
-                scored_before = acc.scored_seq_len
-                submit_ts = time.time()
-                gate_wait_s = submit_ts - gate_wait_since if gate_wait_since is not None else 0.0
-                gate_wait_since = None
-                payload = seq[:submit_len]
-                hop = asyncio.ensure_future(self._follow_forward(payload, request_id, routing_key, state, priority))
-                if gate_cost:
-                    # A task can be cancelled before its coroutine starts.
-                    hop.add_done_callback(lambda _task, cost=gate_cost: gate.release(cost))
-                final_seq = None
-                done_wait = None
-                try:
-                    if overtake and not student_done:
-                        done_wait = asyncio.ensure_future(state.done.wait())
-                        await asyncio.wait({hop, done_wait}, return_when=asyncio.FIRST_COMPLETED)
-                    if not hop.done() and state.student_done and overtake:
-                        # Student finished while this mid hop is in flight: send the final
-                        # request now instead of after the hop returns.
-                        final_seq = state.snapshot()
-                        final_priority = follow_request_priority(True, prioritize_done)
-                        final_submit_ts = time.time()
-                        final_extra = await self._follow_forward(
-                            final_seq, request_id, routing_key, state, final_priority
+        rect_coordinator = getattr(self, "rect_coordinator", None)
+        if rect_coordinator is not None:
+            rect_cfg = get_rect_config_from_env()
+            rect_t = rect_cfg["rect_t"] if rect_cfg is not None else 0
+            await rect_coordinator.register_sequence.remote(request_id)
+            try:
+                while True:
+                    seq = state.snapshot()
+                    student_done = state.student_done
+                    avail_len = follow_submit_len_rect(len(seq), student_done, acc.scored_seq_len, rect_t)
+                    if avail_len > acc.scored_seq_len:
+                        wait_start = time.time()
+                        batch_id = None
+                        stop_updates = asyncio.Event()
+
+                        async def _push_updates(
+                            initial_len: int, initial_done: bool, stop: asyncio.Event = stop_updates
+                        ) -> None:
+                            last_len = initial_len
+                            last_done = initial_done
+                            while not stop.is_set():
+                                state.event.clear()
+                                cur_len = len(state.snapshot())
+                                cur_done = state.student_done
+                                if (cur_done and not last_done) or (cur_len - last_len >= FOLLOW_KV_BLOCK_SIZE):
+                                    last_len = cur_len
+                                    last_done = cur_done
+                                    await rect_coordinator.update_candidate.remote(
+                                        request_id, acc.scored_seq_len, cur_len, cur_done
+                                    )
+                                    if cur_done:
+                                        return
+                                wait_state = asyncio.create_task(state.event.wait())
+                                wait_stop = asyncio.create_task(stop.wait())
+                                try:
+                                    await asyncio.wait({wait_state, wait_stop}, return_when=asyncio.FIRST_COMPLETED)
+                                finally:
+                                    for t in (wait_state, wait_stop):
+                                        if not t.done():
+                                            t.cancel()
+                                    await asyncio.gather(wait_state, wait_stop, return_exceptions=True)
+
+                        updater = asyncio.create_task(_push_updates(len(seq), student_done))
+                        try:
+                            batch_id, _ = await rect_coordinator.acquire_slot.remote(
+                                request_id, acc.scored_seq_len, len(seq), student_done
+                            )
+                        except BaseException:
+                            stop_updates.set()
+                            updater.cancel()
+                            await asyncio.gather(updater, return_exceptions=True)
+                            try:
+                                await rect_coordinator.cancel_or_release.remote(request_id, None)
+                            except Exception:
+                                pass
+                            raise
+                        stop_updates.set()
+                        updater.cancel()
+                        await asyncio.gather(updater, return_exceptions=True)
+
+                        try:
+                            fresh_seq = state.snapshot()
+                            fresh_done = state.student_done
+                            submit_len = follow_submit_len_rect(len(fresh_seq), fresh_done, acc.scored_seq_len, rect_t)
+                            if submit_len <= acc.scored_seq_len:
+                                submit_len = avail_len
+                                fresh_seq = seq
+                                fresh_done = student_done
+                            priority = follow_request_priority(fresh_done, prioritize_done)
+                            if teacher_start_ts is None:
+                                teacher_start_ts = time.time()
+                            scored_before = acc.scored_seq_len
+                            submit_ts = time.time()
+                            gate_wait_s = submit_ts - wait_start
+                            payload = fresh_seq[:submit_len]
+                            hop = asyncio.ensure_future(
+                                self._follow_forward(
+                                    payload,
+                                    request_id,
+                                    routing_key,
+                                    state,
+                                    priority,
+                                    skip_prefix_cache=acc.scored_seq_len == 0,
+                                )
+                            )
+                            done_wait = None
+                            final_seq = None
+                            try:
+                                if overtake and not fresh_done:
+                                    done_wait = asyncio.ensure_future(state.done.wait())
+                                    await asyncio.wait({hop, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                                if not hop.done() and state.student_done and overtake:
+                                    final_snapshot = state.snapshot()
+                                    final_len = follow_submit_len_rect(
+                                        len(final_snapshot), True, acc.scored_seq_len, rect_t
+                                    )
+                                    if final_len > len(payload):
+                                        # Reuse this sequence's slot while the bounded final slice
+                                        # overtakes its mid hop. Acquiring a second window slot can
+                                        # deadlock when all W batches are waiting for final replies.
+                                        await rect_coordinator.update_candidate.remote(
+                                            request_id, acc.scored_seq_len, len(final_snapshot), True
+                                        )
+                                        final_seq = final_snapshot[:final_len]
+                                        final_priority = follow_request_priority(True, prioritize_done)
+                                        final_submit_ts = time.time()
+                                        final_extra = await self._follow_forward(
+                                            final_seq,
+                                            request_id,
+                                            routing_key,
+                                            state,
+                                            final_priority,
+                                            skip_prefix_cache=acc.scored_seq_len == 0,
+                                        )
+                                        if int(final_extra.get("num_cached_tokens") or 0) <= acc.scored_seq_len:
+                                            hop.cancel()
+                                            await asyncio.gather(hop, return_exceptions=True)
+                                extra = None if hop.cancelled() else await hop
+                            finally:
+                                pending = [t for t in (hop, done_wait) if t is not None and not t.done()]
+                                for task in pending:
+                                    task.cancel()
+                                if pending:
+                                    await asyncio.gather(*pending, return_exceptions=True)
+                        finally:
+                            await rect_coordinator.cancel_or_release.remote(request_id, batch_id)
+
+                        extra_calls = 0
+                        if extra is not None:
+                            extra_calls = await self._apply_follow_extract(
+                                acc, payload, extra, request_id, routing_key, state, priority
+                            )
+                        _record(
+                            len(fresh_seq),
+                            submit_len,
+                            scored_before,
+                            extra,
+                            submit_ts,
+                            priority,
+                            gate_wait_s,
+                            extra_calls,
+                            rect_batch_id=batch_id,
                         )
-                        if int(final_extra.get("num_cached_tokens") or 0) <= acc.scored_seq_len:
-                            # Its rows start at or before what is stitched: it covers the hop.
-                            hop.cancel()
-                            await asyncio.gather(hop, return_exceptions=True)
-                    extra = None if hop.cancelled() else await hop
-                finally:
-                    pending_tasks = [task for task in (hop, done_wait) if task is not None and not task.done()]
-                    for task in pending_tasks:
-                        task.cancel()
-                    if pending_tasks:
-                        await asyncio.gather(*pending_tasks, return_exceptions=True)
-                extra_calls = 0
-                if extra is not None:
-                    extra_calls = await self._apply_follow_extract(
-                        acc, payload, extra, request_id, routing_key, state, priority
-                    )
-                _record(len(seq), submit_len, scored_before, extra, submit_ts, priority, gate_wait_s, extra_calls)
-                if final_seq is not None:
-                    # Final rows go last: the hop was dropped, or its rows are stitched because
-                    # the final request read the blocks it computed.
+                        if final_seq is not None:
+                            scored_before = acc.scored_seq_len
+                            extra_calls = await self._apply_follow_extract(
+                                acc, final_seq, final_extra, request_id, routing_key, state, final_priority
+                            )
+                            _record(
+                                len(final_snapshot),
+                                len(final_seq),
+                                scored_before,
+                                final_extra,
+                                final_submit_ts,
+                                final_priority,
+                                0.0,
+                                extra_calls,
+                                rect_batch_id=batch_id,
+                            )
+                    elif state.student_done:
+                        break
+                    else:
+                        await _wait_for_follow_progress_rect(state, acc.scored_seq_len, rect_t)
+            finally:
+                try:
+                    await rect_coordinator.unregister_sequence.remote(request_id)
+                except Exception:
+                    pass
+        else:
+            while True:
+                seq = state.snapshot()
+                student_done = state.student_done
+                submit_len = follow_submit_len(len(seq), student_done, acc.scored_seq_len)
+                if submit_len > acc.scored_seq_len:
+                    gate_cost = 0
+                    if gate is not None and not student_done:
+                        if not gate.try_acquire(submit_len - acc.scored_seq_len):
+                            # Wait for a slot; the Student finishing sends the final request right away.
+                            if gate_wait_since is None:
+                                gate_wait_since = time.time()
+                            state.event.clear()
+                            if not state.student_done:
+                                await gate.wait_release_or(state.event)
+                            continue
+                        gate_cost = submit_len - acc.scored_seq_len
+                    priority = follow_request_priority(student_done, prioritize_done)
+                    if teacher_start_ts is None:
+                        teacher_start_ts = time.time()
                     scored_before = acc.scored_seq_len
-                    extra_calls = await self._apply_follow_extract(
-                        acc, final_seq, final_extra, request_id, routing_key, state, final_priority
+                    submit_ts = time.time()
+                    gate_wait_s = submit_ts - gate_wait_since if gate_wait_since is not None else 0.0
+                    gate_wait_since = None
+                    payload = seq[:submit_len]
+                    hop = asyncio.ensure_future(
+                        self._follow_forward(
+                            payload,
+                            request_id,
+                            routing_key,
+                            state,
+                            priority,
+                            skip_prefix_cache=acc.scored_seq_len == 0,
+                        )
                     )
-                    _record(
-                        len(final_seq),
-                        len(final_seq),
-                        scored_before,
-                        final_extra,
-                        final_submit_ts,
-                        final_priority,
-                        0.0,
-                        extra_calls,
-                    )
-            elif state.student_done:
-                break
-            else:
-                await _wait_for_follow_progress(state, acc.scored_seq_len)
+                    if gate_cost:
+                        # A task can be cancelled before its coroutine starts.
+                        hop.add_done_callback(lambda _task, cost=gate_cost: gate.release(cost))
+                    final_seq = None
+                    done_wait = None
+                    try:
+                        if overtake and not student_done:
+                            done_wait = asyncio.ensure_future(state.done.wait())
+                            await asyncio.wait({hop, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                        if not hop.done() and state.student_done and overtake:
+                            # Student finished while this mid hop is in flight: send the final
+                            # request now instead of after the hop returns.
+                            final_seq = state.snapshot()
+                            final_priority = follow_request_priority(True, prioritize_done)
+                            final_submit_ts = time.time()
+                            final_extra = await self._follow_forward(
+                                final_seq,
+                                request_id,
+                                routing_key,
+                                state,
+                                final_priority,
+                                skip_prefix_cache=acc.scored_seq_len == 0,
+                            )
+                            if int(final_extra.get("num_cached_tokens") or 0) <= acc.scored_seq_len:
+                                # Its rows start at or before what is stitched: it covers the hop.
+                                hop.cancel()
+                                await asyncio.gather(hop, return_exceptions=True)
+                        extra = None if hop.cancelled() else await hop
+                    finally:
+                        pending_tasks = [task for task in (hop, done_wait) if task is not None and not task.done()]
+                        for task in pending_tasks:
+                            task.cancel()
+                        if pending_tasks:
+                            await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    extra_calls = 0
+                    if extra is not None:
+                        extra_calls = await self._apply_follow_extract(
+                            acc, payload, extra, request_id, routing_key, state, priority
+                        )
+                    _record(len(seq), submit_len, scored_before, extra, submit_ts, priority, gate_wait_s, extra_calls)
+                    if final_seq is not None:
+                        # Final rows go last: the hop was dropped, or its rows are stitched because
+                        # the final request read the blocks it computed.
+                        scored_before = acc.scored_seq_len
+                        extra_calls = await self._apply_follow_extract(
+                            acc, final_seq, final_extra, request_id, routing_key, state, final_priority
+                        )
+                        _record(
+                            len(final_seq),
+                            len(final_seq),
+                            scored_before,
+                            final_extra,
+                            final_submit_ts,
+                            final_priority,
+                            0.0,
+                            extra_calls,
+                        )
+                elif state.student_done:
+                    break
+                else:
+                    await _wait_for_follow_progress(state, acc.scored_seq_len)
 
         teacher_ids, teacher_logprobs = acc.finalize()
+        if os.environ.get("FOPD_FOLLOW_VALIDATE") == "1" and not getattr(self, "_follow_validated", False):
+            # One real one-shot comparison per worker, only in correctness runs.
+            # Claim before awaiting so concurrent sequences do not all re-score.
+            self._follow_validated = True
+            check_ids, check_lps, check_extra = await self.compute_teacher_logprobs_single(
+                state.snapshot(), state.multi_modal_data, state.mm_processor_kwargs, routing_key
+            )
+            assert teacher_ids.shape == check_ids.shape, "follow/one-shot shape mismatch"
+            ids_sorted, order = teacher_ids[:-1].sort(dim=-1)
+            check_sorted, check_order = check_ids[:-1].sort(dim=-1)
+            assert torch.equal(ids_sorted, check_sorted), "follow/one-shot token IDs differ"
+            delta = (teacher_logprobs[:-1].gather(-1, order) - check_lps[:-1].gather(-1, check_order)).abs().flatten()
+            assert torch.isfinite(delta).all(), "non-finite follow/one-shot logprobs"
+            report = {
+                "request_id": request_id,
+                "tokens": len(state.snapshot()),
+                "mean_abs": delta.mean().item(),
+                "p99_abs": torch.quantile(delta, 0.99).item(),
+                "max_abs": delta.max().item(),
+                "oneshot_cached_tokens": check_extra.get("num_cached_tokens"),
+            }
+            if report["max_abs"] > 0.1:
+                repeat_ids, repeat_lps, _ = await self.compute_teacher_logprobs_single(
+                    state.snapshot(), state.multi_modal_data, state.mm_processor_kwargs, routing_key
+                )
+                repeat_sorted, repeat_order = repeat_ids[:-1].sort(dim=-1)
+                assert torch.equal(check_sorted, repeat_sorted), "repeated one-shot token IDs differ"
+                repeat_delta = (repeat_lps[:-1].gather(-1, repeat_order) - check_lps[:-1].gather(-1, check_order)).abs()
+                report["oneshot_repeat_mean_abs"] = repeat_delta.mean().item()
+                report["oneshot_repeat_max_abs"] = repeat_delta.max().item()
+                per_token = (
+                    (teacher_logprobs[:-1].gather(-1, order) - check_lps[:-1].gather(-1, check_order))
+                    .abs()
+                    .mean(dim=-1)
+                )
+                positions = per_token.topk(min(8, len(per_token))).indices.tolist()
+                report["largest_differences"] = [[pos, per_token[pos].item()] for pos in positions]
+            logger.warning("Teacher follow one-shot comparison: %s", json.dumps(report))
+            trace_dir = os.environ.get("FOPD_SAMPLE_TRACE_DIR")
+            if trace_dir:
+                os.makedirs(trace_dir, exist_ok=True)
+                with open(os.path.join(trace_dir, "follow_validation.jsonl"), "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(report) + "\n")
         extra_out["teacher_start_ts"] = teacher_start_ts
         extra_out["teacher_done_ts"] = time.time()
         extra_out["teacher_num_requests"] = num_requests
