@@ -33,9 +33,9 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 def _configure_teacher_follow_replicas(replicas, rollout_config, distillation_config, raise_kv_floor=True) -> None:
     """Enable follow-only engine settings on Teacher replicas.
 
-    Batch-invariant attention keeps growing prefixes numerically closer to a
-    one-shot of the finished sequence. The KV floor is needed because follow
-    retains live prefixes; the student-copied gpu_memory_utilization is often
+    Batch invariance is separately controlled by inference.full_determinism;
+    enabling follow alone does not turn it on. The KV floor is needed because
+    follow retains live prefixes; the student-copied gpu_memory_utilization is often
     too small. Override via distillation.teacher_follow_min_gpu_memory_utilization
     or teacher engine_kwargs.vllm.gpu_memory_utilization.
 

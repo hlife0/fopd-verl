@@ -750,6 +750,36 @@ class AsyncTeacherLLMServerManager:
                 )
                 positions = per_token.topk(min(8, len(per_token))).indices.tolist()
                 report["largest_differences"] = [[pos, per_token[pos].item()] for pos in positions]
+                # Re-score the prefix that supplied the worst row without reading
+                # KV cache. This distinguishes prefix-length arithmetic from a
+                # bad stitched offset; a repeated full-sequence call cannot.
+                worst_pos = positions[0]
+                source_hop = next(
+                    (
+                        row
+                        for row in reversed(request_log)
+                        if row["num_cached"] is not None and row["num_cached"] <= worst_pos < row["payload_len"] - 1
+                    ),
+                    None,
+                )
+                if source_hop is not None:
+                    prefix_len = source_hop["payload_len"]
+                    prefix_ids, prefix_lps, _ = await self.compute_teacher_logprobs_single(
+                        state.snapshot()[:prefix_len], state.multi_modal_data, state.mm_processor_kwargs, routing_key
+                    )
+                    prefix_sorted, prefix_order = prefix_ids[:-1].sort(dim=-1)
+                    assert torch.equal(prefix_sorted, check_sorted[: prefix_len - 1]), "prefix token IDs differ"
+                    prefix_values = prefix_lps[:-1].gather(-1, prefix_order)
+                    prefix_vs_full = (prefix_values - check_lps[:-1].gather(-1, check_order)[: prefix_len - 1]).abs()
+                    prefix_vs_follow = (prefix_values - teacher_logprobs[:-1].gather(-1, order)[: prefix_len - 1]).abs()
+                    report["prefix_check"] = {
+                        "length": prefix_len,
+                        "position": worst_pos,
+                        "prefix_vs_full_mean_abs": prefix_vs_full.mean().item(),
+                        "prefix_vs_full_max_abs": prefix_vs_full.max().item(),
+                        "at_position_prefix_vs_full": prefix_vs_full[worst_pos].mean().item(),
+                        "at_position_prefix_vs_follow": prefix_vs_follow[worst_pos].mean().item(),
+                    }
             logger.warning("Teacher follow one-shot comparison: %s", json.dumps(report))
             trace_dir = os.environ.get("FOPD_SAMPLE_TRACE_DIR")
             if trace_dir:
