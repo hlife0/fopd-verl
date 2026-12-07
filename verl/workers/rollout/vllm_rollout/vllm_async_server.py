@@ -644,7 +644,12 @@ class vLLMHttpServer:
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
-        if self.config.full_determinism:
+        profile_seed = os.environ.get("FOPD_ROLLOUT_FIXED_SEED")
+        if profile_seed is not None:
+            # Profiling can pin request sampling without enabling torch's global
+            # deterministic mode, which rejects some EAGLE Inductor autotuning.
+            sampling_params.setdefault("seed", int(profile_seed))
+        elif self.config.full_determinism:
             sampling_params.setdefault("seed", self.replica_rank + self.config.seed)
 
         if kv_transfer_params is not None:

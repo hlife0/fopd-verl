@@ -51,12 +51,14 @@ def get_rect_config_from_env(default_pp_size: int = 1) -> Optional[dict[str, Any
         raise ValueError("FOPD_RECT_T must be at least 17 to preserve KV block alignment")
     min_batch_tokens = int(os.environ.get("FOPD_RECT_MIN_BATCH_TOKENS") or 256)
     max_wait_ms = float(os.environ.get("FOPD_RECT_MAX_WAIT_MS") or 20.0)
+    duty_fraction = float(os.environ.get("FOPD_RECT_DUTY_PCT", "100")) / 100
     return {
         "rect_b": rect_b,
         "rect_t": rect_t,
         "window": window,
         "min_batch_tokens": min_batch_tokens,
         "max_wait_s": max_wait_ms / 1000.0,
+        "duty_fraction": duty_fraction,
     }
 
 
@@ -107,12 +109,16 @@ class RectangleQueueCore:
         window: int = 4,
         min_batch_tokens: int = 256,
         max_wait_s: float = 0.02,
+        duty_fraction: float = 1.0,
     ):
         self.rect_b = max(int(rect_b), 1)
         self.rect_t = max(int(rect_t), 1)
         self.window = max(int(window), 1)
         self.min_batch_tokens = max(0, int(min_batch_tokens))
         self.max_wait_s = max(0.0, float(max_wait_s))
+        self.duty_fraction = float(duty_fraction)
+        if not 0 <= self.duty_fraction <= 1:
+            raise ValueError("Teacher rectangle duty fraction must be between 0 and 1")
 
         self.registered: dict[str, bool] = {}  # seq_id -> student_done
         self.waiting: dict[str, _Candidate] = {}
@@ -121,6 +127,9 @@ class RectangleQueueCore:
         self.reset_stats()
 
     def reset_stats(self) -> None:
+        self._burst_start: Optional[float] = None
+        self._burst_remaining = self.rect_b * self.window
+        self._cooldown_until = 0.0
         self.batches_dispatched = 0
         self.reqs_dispatched = 0
         self.tokens_dispatched = 0
@@ -147,6 +156,7 @@ class RectangleQueueCore:
                 members.discard(seq_id)
                 if not members:
                     del self.in_flight_batches[batch_id]
+        self._finish_burst_if_idle(time.monotonic())
 
     def upsert_candidate(
         self,
@@ -187,11 +197,22 @@ class RectangleQueueCore:
         if not valid:
             return None, [], None
 
+        paced = self.duty_fraction < 1 and self.num_unfinished_registered > 0
+        if paced:
+            if self.duty_fraction == 0:
+                return None, [], None  # Student completion calls _pump again.
+            if now < self._cooldown_until:
+                return None, [], max(0.001, self._cooldown_until - now)
+            if self._burst_remaining <= 0:
+                return None, [], None  # Drain this bounded PP window before resting.
+
         has_done = any(cand.student_done for cand, _, _ in valid)
         # The engine may repack partially filled client dispatches. Charge the
         # actual sequences against B * W, otherwise W singleton dispatches use
         # the entire window and can collapse PP into just one engine batch.
         available_slots = self.rect_b * self.window - sum(len(v) for v in self.in_flight_batches.values())
+        if paced:
+            available_slots = min(available_slots, self._burst_remaining)
         if available_slots <= 0:
             return None, [], None
 
@@ -229,6 +250,10 @@ class RectangleQueueCore:
             chosen.append((cand.seq_id, submit_len))
             members.add(cand.seq_id)
         self.in_flight_batches[batch_id] = members
+        if paced:
+            if self._burst_start is None:
+                self._burst_start = float(now)
+            self._burst_remaining -= len(members)
 
         self.batches_dispatched += 1
         self.reqs_dispatched += len(chosen)
@@ -241,7 +266,16 @@ class RectangleQueueCore:
             self.timeout_batches += 1
         return batch_id, chosen, None
 
-    def release_slot(self, batch_id: int, seq_id: str) -> bool:
+    def _finish_burst_if_idle(self, now: float) -> None:
+        if self.in_flight_batches or self._burst_start is None:
+            return
+        if 0 < self.duty_fraction < 1:
+            busy = max(0.0, now - self._burst_start)
+            self._cooldown_until = now + busy * (1 / self.duty_fraction - 1)
+        self._burst_start = None
+        self._burst_remaining = self.rect_b * self.window
+
+    def release_slot(self, batch_id: int, seq_id: str, now: Optional[float] = None) -> bool:
         """Release one sequence's slot in ``batch_id``. Returns True if the batch is now empty."""
         members = self.in_flight_batches.get(batch_id)
         if members is None:
@@ -249,6 +283,7 @@ class RectangleQueueCore:
         members.discard(seq_id)
         if not members:
             del self.in_flight_batches[batch_id]
+            self._finish_burst_if_idle(time.monotonic() if now is None else now)
             return True
         return False
 
@@ -261,6 +296,7 @@ class RectangleQueueCore:
             "window": self.window,
             "min_batch_tokens": self.min_batch_tokens,
             "max_wait_s": self.max_wait_s,
+            "duty_fraction": self.duty_fraction,
             "batches_dispatched": self.batches_dispatched,
             "reqs_dispatched": self.reqs_dispatched,
             "tokens_dispatched": self.tokens_dispatched,
@@ -287,6 +323,7 @@ class TeacherRectangleCoordinator:
         min_batch_tokens: int = 256,
         max_wait_s: float = 0.02,
         trace_dir: Optional[str] = None,
+        duty_fraction: float = 1.0,
     ):
         self.core = RectangleQueueCore(
             rect_b=rect_b,
@@ -294,6 +331,7 @@ class TeacherRectangleCoordinator:
             window=window,
             min_batch_tokens=min_batch_tokens,
             max_wait_s=max_wait_s,
+            duty_fraction=duty_fraction,
         )
         self.trace_dir = trace_dir
         self._waiters: dict[str, asyncio.Future[tuple[int, int]]] = {}
@@ -357,6 +395,7 @@ class TeacherRectangleCoordinator:
         if seq_id not in self._waiters:
             if student_done:
                 self.core.mark_sequence_done(seq_id)
+                self._pump()  # Immediately lift pacing when the final Student finishes.
             return
         self.core.upsert_candidate(seq_id, scored_seq_len, seq_len, student_done, time.monotonic())
         self._pump()

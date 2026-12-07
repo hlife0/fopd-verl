@@ -177,8 +177,10 @@ class TeacherModelManager:
                 self.distillation_config,
                 raise_kv_floor=not self.on_student_gpus,
             )
-        if self.on_student_gpus and self.distillation_config.teacher_green_sms:
+        if self.on_student_gpus:
             for replica in self.rollout_replicas:
+                # Zero disables the SM cap while preserving the Teacher role for
+                # shared-GPU diagnostics and avoiding inherited Student exclusions.
                 replica.extra_env_vars["VERL_GREEN_SMS"] = str(self.distillation_config.teacher_green_sms)
         split_resource_pools = split_resource_pool(self.resource_pool, split_size=per_replica_world_size)
         assert len(split_resource_pools) == len(self.rollout_replicas)

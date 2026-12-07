@@ -1601,6 +1601,14 @@ class PPOTrainer(ABC):
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
             fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+            token_ids = {}
+            if os.environ.get("FOPD_ROLLOUT_TOKEN_IDS") == "1":
+                # Preserve the actual scoring workload for standalone Teacher
+                # timing; decoding and retokenizing text can change token IDs.
+                token_ids = {
+                    f"{field[:-1]}_token_ids": [part.cpu().tolist() for part in data[field].unbind()]
+                    for field in ("prompts", "responses")
+                }
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
 
@@ -1631,6 +1639,9 @@ class PPOTrainer(ABC):
             scores = [scores[i] for i in sorted_indices]
 
             reward_extra_infos_dict = {"uid": [batch.keys[i] for i in sorted_indices]}
+            reward_extra_infos_dict.update(
+                {key: [values[i] for i in sorted_indices] for key, values in token_ids.items()}
+            )
 
             self._dump_generations(
                 inputs=inputs,

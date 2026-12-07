@@ -171,7 +171,46 @@ def test_get_rect_config_from_env(monkeypatch):
         "window": 4,
         "min_batch_tokens": 256,
         "max_wait_s": 0.02,
+        "duty_fraction": 1.0,
     }
+
+
+def test_pacing_drains_bounded_window_then_waits():
+    core = RectangleQueueCore(rect_b=1, rect_t=64, window=2, min_batch_tokens=0, duty_fraction=0.25)
+    for sid in ("a", "b", "c"):
+        core.upsert_candidate(sid, 0, 100, False, now=10)
+    a = core.select_next_batch(now=10)[0]
+    b = core.select_next_batch(now=10)[0]
+    core.release_slot(a, "a", now=11)
+    assert core.select_next_batch(now=11) == (None, [], None)
+    core.release_slot(b, "b", now=12)
+    assert core.select_next_batch(now=12) == (None, [], 6)
+    assert core.select_next_batch(now=17) == (None, [], 1)
+    assert core.select_next_batch(now=18)[1] == [("c", 49)]
+
+
+def test_student_completion_lifts_pacing_for_entire_tail():
+    core = RectangleQueueCore(rect_b=1, rect_t=64, window=1, min_batch_tokens=0, duty_fraction=0.1)
+    core.upsert_candidate("a", 0, 200, False, now=10)
+    bid = core.select_next_batch(now=10)[0]
+    core.release_slot(bid, "a", now=11)
+    core.upsert_candidate("a", 49, 200, False, now=11)
+    assert core.select_next_batch(now=11)[2] == 9
+    core.upsert_candidate("a", 49, 200, True, now=11)
+    bid, chosen, _ = core.select_next_batch(now=11)
+    assert chosen == [("a", 113)]
+    core.release_slot(bid, "a", now=11.2)
+    core.upsert_candidate("a", 113, 200, True, now=11.2)
+    assert core.select_next_batch(now=11.2)[1] == [("a", 177)]
+
+
+def test_zero_duty_waits_for_every_student():
+    core = RectangleQueueCore(rect_b=2, rect_t=64, min_batch_tokens=0, duty_fraction=0)
+    core.upsert_candidate("a", 0, 40, True, now=0)
+    core.upsert_candidate("b", 0, 40, False, now=0)
+    assert core.select_next_batch(now=100) == (None, [], None)
+    core.upsert_candidate("b", 0, 40, True, now=100)
+    assert core.select_next_batch(now=100)[1] == [("a", 40), ("b", 40)]
 
 
 def test_soft_floor_dispatches_without_waiting_for_full_rectangle():
@@ -279,6 +318,27 @@ def test_rectangle_finish_during_hop(monkeypatch, overtake, computed):
         assert all(row["hole_fills"] == 0 and row["new_tokens"] <= 64 for row in rows)
         assert rows[1]["overtaken"] == (overtake and not computed)
         assert not actor.core.in_flight_batches and not actor._waiters and not actor.core.registered
+
+    asyncio.run(run())
+
+
+def test_last_student_without_waiter_wakes_paced_coordinator():
+    import asyncio
+
+    async def run():
+        actor, _ = _local_coordinator(rect_b=1, rect_t=64, window=1, duty_fraction=0)
+        actor.register_sequence("last_student")
+        pending = asyncio.create_task(actor.acquire_slot("done_student", 0, 40, True))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        actor.update_candidate("last_student", 0, 0, True)
+        batch, length = await asyncio.wait_for(pending, 0.1)
+        assert length == 40
+        actor.cancel_or_release("done_student", batch)
+        actor.unregister_sequence("done_student")
+        actor.unregister_sequence("last_student")
+        assert not actor.core.in_flight_batches and not actor._waiters
+        assert actor.core._cooldown_until == 0
 
     asyncio.run(run())
 
