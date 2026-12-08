@@ -37,8 +37,10 @@ def test_follow_submit_len_rect_alignment_and_slicing():
     assert follow_submit_len_rect(seq_len=25, student_done=True, scored_seq_len=0, rect_t=16) == 25
 
 
+@pytest.mark.parametrize("uncapped_final", [False, True])
 @pytest.mark.parametrize("rect_t", [64, 256])
-def test_rect_stitching_matches_oneshot_without_holes(rect_t: int):
+def test_rect_stitching_matches_oneshot_without_holes(monkeypatch, rect_t: int, uncapped_final: bool):
+    monkeypatch.setenv("FOPD_RECT_FINAL_UNCAPPED", str(int(uncapped_final)))
     rng = random.Random(42 + rect_t)
     width = 2
     prompt_len = rng.randint(60, 120)
@@ -110,6 +112,18 @@ def test_rectangle_queue_done_first_and_largest_pending_first():
     assert not core.release_slot(batch_id, "s2")
     assert core.release_slot(batch_id, "s3")
     assert len(core.in_flight_batches) == 0
+
+
+def test_uncapped_final_keeps_mid_slice_and_window_limits(monkeypatch):
+    monkeypatch.setenv("FOPD_RECT_FINAL_UNCAPPED", "1")
+    core = RectangleQueueCore(rect_b=1, rect_t=64, window=1, min_batch_tokens=0)
+    core.upsert_candidate("mid", 49, 400, False, now=0)
+    batch, chosen, _ = core.select_next_batch(now=0)
+    assert chosen == [("mid", 113)]
+    core.upsert_candidate("done", 49, 400, True, now=0)
+    assert core.select_next_batch(now=0)[0] is None
+    core.release_slot(batch, "mid")
+    assert core.select_next_batch(now=0)[1] == [("done", 400)]
 
 
 def test_rectangle_queue_fill_threshold_timeout_and_window_cap():
@@ -266,8 +280,9 @@ def _local_coordinator(**kwargs):
     return actor, handle
 
 
+@pytest.mark.parametrize("uncapped_final", [False, True])
 @pytest.mark.parametrize("overtake,computed", [(False, False), (True, False), (True, True)])
-def test_rectangle_finish_during_hop(monkeypatch, overtake, computed):
+def test_rectangle_finish_during_hop(monkeypatch, overtake, computed, uncapped_final):
     import asyncio
     import json
 
@@ -281,6 +296,7 @@ def test_rectangle_finish_during_hop(monkeypatch, overtake, computed):
 
     monkeypatch.setenv("FOPD_RECT_B", "1")
     monkeypatch.setenv("FOPD_RECT_T", "64")
+    monkeypatch.setenv("FOPD_RECT_FINAL_UNCAPPED", str(int(uncapped_final)))
 
     async def run():
         actor, handle = _local_coordinator(rect_b=1, rect_t=64, window=1, min_batch_tokens=0)
@@ -298,24 +314,26 @@ def test_rectangle_finish_during_hop(monkeypatch, overtake, computed):
         assert teacher.calls[-1] == ("r", 49, 1)
         if computed:
             teacher.compute("r", 49)
-        state.update_response(list(range(100, 145)))
+        final_length = 180 if uncapped_final else 53
+        state.update_response(list(range(100, 100 + final_length - 8)))
         state.mark_done()
         await _settle()
         if not overtake:
             assert teacher.calls[-1] == ("r", 49, 1)
             teacher.release("r", 49)
             await _settle()
-        assert teacher.calls[-1] == ("r", 53, 0)
+        assert teacher.calls[-1] == ("r", final_length, 0)
         assert len(actor.core.in_flight_batches) == 1
-        teacher.release("r", 53)
+        teacher.release("r", final_length)
         await _settle()
         if computed:
             assert not task.done()
             teacher.release("r", 49)
         ids, lps, extra = await asyncio.wait_for(task, 1.0)
-        _assert_matches_oneshot(ids, lps, 53, 2)
+        _assert_matches_oneshot(ids, lps, final_length, 2)
         rows = json.loads(extra["teacher_requests"])
-        assert all(row["hole_fills"] == 0 and row["new_tokens"] <= 64 for row in rows)
+        assert all(row["hole_fills"] == 0 for row in rows)
+        assert all(row["new_tokens"] <= 64 for row in rows if not uncapped_final or row["priority"] != 0)
         assert rows[1]["overtaken"] == (overtake and not computed)
         assert not actor.core.in_flight_batches and not actor._waiters and not actor.core.registered
 

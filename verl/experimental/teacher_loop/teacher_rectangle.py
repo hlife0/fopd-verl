@@ -73,13 +73,15 @@ def follow_submit_len_rect(
 
     Preserves the ``16k + 1`` KV block boundary alignment of ``follow_submit_len``
     for any intermediate hop (including long finished sequences sliced by ``rect_t``).
+    FOPD_RECT_FINAL_UNCAPPED=1 sends a finished sequence's remaining suffix in
+    one request; the Teacher engine still enforces its per-step token budget.
     """
     if seq_len <= scored_seq_len:
         return 0
     if rect_t <= 0:
         return follow_submit_len(seq_len, student_done, scored_seq_len, block_size)
     if student_done:
-        if seq_len - scored_seq_len <= rect_t:
+        if os.environ.get("FOPD_RECT_FINAL_UNCAPPED") == "1" or seq_len - scored_seq_len <= rect_t:
             return seq_len
         capped = scored_seq_len + rect_t
         blocks = (capped - 1) // block_size * block_size
