@@ -23,6 +23,10 @@ import torch
 from omegaconf import DictConfig
 from torch.nn import functional as F
 
+from verl.experimental.teacher_loop.teacher_dynamic_budget import (
+    DynamicTeacherPacer,
+    get_dyn_budget_config_from_env,
+)
 from verl.experimental.teacher_loop.teacher_follow import (
     FOLLOW_KV_BLOCK_SIZE,
     FollowMidGate,
@@ -177,6 +181,7 @@ class AsyncTeacherLLMServerManager:
         config: DictConfig,
         teacher_client: dict[str, LLMServerClient],
         rect_coordinator: Any = None,
+        dyn_budget_config: Optional[dict[str, Any]] = None,
     ):
         self.distillation_config: DistillationConfig = omega_conf_to_dataclass(config.distillation)
         self.distillation_loss_config: DistillationLossConfig = self.distillation_config.distillation_loss
@@ -192,6 +197,9 @@ class AsyncTeacherLLMServerManager:
         self.teacher_client: dict[str, LLMServerClient] = teacher_client
         self.follow_mid_gate = _make_follow_mid_gate(self.distillation_config, config)
         self.rect_coordinator = rect_coordinator
+        if dyn_budget_config is None and self.distillation_config.teacher_follow:
+            dyn_budget_config = get_dyn_budget_config_from_env()
+        self.dyn_pacer = DynamicTeacherPacer(**dyn_budget_config) if dyn_budget_config is not None else None
 
     def _resolve_teacher_key(self, routing_key: Optional[str]) -> str:
         if len(self.teacher_model_configs) == 1:
@@ -633,6 +641,107 @@ class AsyncTeacherLLMServerManager:
                     await rect_coordinator.unregister_sequence.remote(request_id)
                 except Exception:
                     pass
+        dyn_pacer: Optional[DynamicTeacherPacer] = getattr(self, "dyn_pacer", None)
+        if dyn_pacer is not None:
+            dyn_pacer.register_sequence(request_id, state)
+            try:
+                while True:
+                    wait_start = time.time()
+                    submit_len, is_done_disp = await dyn_pacer.wait_and_admit(request_id, state, acc.scored_seq_len)
+                    seq = state.snapshot()
+                    student_done = state.student_done
+                    if student_done:
+                        submit_len = follow_submit_len(len(seq), True, acc.scored_seq_len)
+                        if not is_done_disp and submit_len > acc.scored_seq_len:
+                            dyn_pacer.record_done_dispatch(submit_len - acc.scored_seq_len)
+                    if submit_len > acc.scored_seq_len:
+                        priority = follow_request_priority(student_done, prioritize_done)
+                        if teacher_start_ts is None:
+                            teacher_start_ts = time.time()
+                        scored_before = acc.scored_seq_len
+                        submit_ts = time.time()
+                        gate_wait_s = max(0.0, submit_ts - wait_start)
+                        payload = seq[:submit_len]
+                        if validation_prefixes is not None:
+                            validation_prefixes.append(list(payload))
+                        is_mid = not student_done
+                        if is_mid:
+                            dyn_pacer.set_in_flight_mid(request_id, True)
+                        hop = asyncio.ensure_future(
+                            self._follow_forward(
+                                payload,
+                                request_id,
+                                routing_key,
+                                state,
+                                priority,
+                                skip_prefix_cache=acc.scored_seq_len == 0,
+                            )
+                        )
+                        if is_mid:
+                            hop.add_done_callback(
+                                lambda _task, rid=request_id: dyn_pacer.set_in_flight_mid(rid, False)
+                            )
+                        final_seq = None
+                        done_wait = None
+                        try:
+                            if overtake and not student_done:
+                                done_wait = asyncio.ensure_future(state.done.wait())
+                                await asyncio.wait({hop, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                            if not hop.done() and state.student_done and overtake:
+                                final_seq = state.snapshot()
+                                if len(final_seq) > len(payload):
+                                    dyn_pacer.record_done_dispatch(len(final_seq) - acc.scored_seq_len)
+                                    final_priority = follow_request_priority(True, prioritize_done)
+                                    final_submit_ts = time.time()
+                                    final_extra = await self._follow_forward(
+                                        final_seq,
+                                        request_id,
+                                        routing_key,
+                                        state,
+                                        final_priority,
+                                        skip_prefix_cache=acc.scored_seq_len == 0,
+                                    )
+                                    if int(final_extra.get("num_cached_tokens") or 0) <= acc.scored_seq_len:
+                                        hop.cancel()
+                                        await asyncio.gather(hop, return_exceptions=True)
+                                else:
+                                    final_seq = None
+                            extra = None if hop.cancelled() else await hop
+                        finally:
+                            pending_tasks = [task for task in (hop, done_wait) if task is not None and not task.done()]
+                            for task in pending_tasks:
+                                task.cancel()
+                            if pending_tasks:
+                                await asyncio.gather(*pending_tasks, return_exceptions=True)
+                        extra_calls = 0
+                        if extra is not None:
+                            extra_calls = await self._apply_follow_extract(
+                                acc, payload, extra, request_id, routing_key, state, priority
+                            )
+                            dyn_pacer.update_scored_len(request_id, acc.scored_seq_len)
+                        _record(
+                            len(seq), submit_len, scored_before, extra, submit_ts, priority, gate_wait_s, extra_calls
+                        )
+                        if final_seq is not None:
+                            scored_before = acc.scored_seq_len
+                            extra_calls = await self._apply_follow_extract(
+                                acc, final_seq, final_extra, request_id, routing_key, state, final_priority
+                            )
+                            dyn_pacer.update_scored_len(request_id, acc.scored_seq_len)
+                            _record(
+                                len(final_seq),
+                                len(final_seq),
+                                scored_before,
+                                final_extra,
+                                final_submit_ts,
+                                final_priority,
+                                0.0,
+                                extra_calls,
+                            )
+                    elif state.student_done:
+                        break
+            finally:
+                dyn_pacer.unregister_sequence(request_id)
         else:
             while True:
                 seq = state.snapshot()

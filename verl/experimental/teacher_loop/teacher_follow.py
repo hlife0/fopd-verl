@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -143,13 +143,14 @@ def follow_submit_len(
     student_done: bool,
     scored_seq_len: int,
     block_size: int = FOLLOW_KV_BLOCK_SIZE,
+    min_hop: Optional[int] = None,
 ) -> int:
     """How many prefix tokens to send. 0 means wait.
 
     While Student is decoding, send whole KV blocks plus one token (see
     FOLLOW_KV_BLOCK_SIZE); the rest waits. After Student finishes, send the
-    remaining full prefix. With FOPD_FOLLOW_MIN_HOP=N, a mid-follow hop also
-    waits until it carries at least N new tokens.
+    remaining full prefix. With FOPD_FOLLOW_MIN_HOP=N (or ``min_hop``), a
+    mid-follow hop also waits until it carries at least N new tokens.
     """
     if seq_len <= scored_seq_len:
         return 0
@@ -158,7 +159,8 @@ def follow_submit_len(
     blocks = (seq_len - 1) // block_size * block_size
     if blocks == 0 or blocks + 1 <= scored_seq_len:
         return 0
-    if blocks + 1 - scored_seq_len < int(os.environ.get("FOPD_FOLLOW_MIN_HOP") or 0):
+    hop_floor = int(os.environ.get("FOPD_FOLLOW_MIN_HOP") or 0) if min_hop is None else int(min_hop)
+    if blocks + 1 - scored_seq_len < hop_floor:
         return 0
     return blocks + 1
 
@@ -355,6 +357,12 @@ class StudentTokenState:
         self.ready = asyncio.Event()
         self.done = asyncio.Event()
         self.loop = asyncio.get_running_loop()
+        self._on_change: Optional[Callable[[], None]] = None
+
+    def _notify_change(self) -> None:
+        cb = self._on_change
+        if cb is not None:
+            cb()
 
     def set_prompt(
         self,
@@ -365,6 +373,7 @@ class StudentTokenState:
         self.prompt_ids = list(prompt_ids)
         self.multi_modal_data = multi_modal_data
         self.mm_processor_kwargs = mm_processor_kwargs
+        self._notify_change()
         self.ready.set()
         self.event.set()
 
@@ -374,6 +383,7 @@ class StudentTokenState:
         if len(token_ids) < len(self.response_ids):
             return
         self.response_ids = list(token_ids)
+        self._notify_change()
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -385,6 +395,7 @@ class StudentTokenState:
 
     def mark_done(self) -> None:
         self.student_done = True
+        self._notify_change()
         self.done.set()
         self.event.set()
 

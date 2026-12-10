@@ -19,6 +19,11 @@ from uuid import uuid4
 
 from omegaconf import DictConfig, OmegaConf
 
+from verl.experimental.teacher_loop.teacher_dynamic_budget import (
+    get_dyn_budget_config_from_env,
+    init_dyn_mmap_file,
+    write_dyn_budget_state,
+)
 from verl.experimental.teacher_loop.teacher_rectangle import get_rect_config_from_env, write_rect_state
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
 from verl.utils.config import omega_conf_to_dataclass
@@ -97,6 +102,30 @@ def _configure_teacher_follow_replicas(replicas, rollout_config, distillation_co
                 extra_env["VERL_TEACHER_RECT_B"] = str(rect_cfg["rect_b"])
                 if dynamic:
                     extra_env["VERL_TEACHER_RECT_STATE_FILE"] = state_file
+    dyn_cfg = get_dyn_budget_config_from_env()
+    if dyn_cfg is not None:
+        mmap_file = dyn_cfg.get("mmap_file") or f"/tmp/fopd-dyn-mmap-{uuid4().hex}.bin"
+        init_dyn_mmap_file(mmap_file)
+        os.environ["VERL_TEACHER_DYN_MMAP_FILE"] = mmap_file
+        vllm_ek["async_scheduling"] = False
+        if dyn_cfg["dynamic_engine_m"]:
+            max_tier_m = max(int(row[1]) for row in dyn_cfg["tiers"])
+            cap = int(os.environ.get("FOPD_DYN_ENGINE_CAP") or max_tier_m)
+            if cap < max_tier_m:
+                raise ValueError("FOPD_DYN_ENGINE_CAP must cover the maximum M_max across all dynamic tiers")
+            vllm_ek["max_num_batched_tokens"] = cap
+            state_file = dyn_cfg.get("state_file") or f"/tmp/fopd-dyn-state-{uuid4().hex}.txt"
+            os.environ["VERL_TEACHER_DYN_STATE_FILE"] = state_file
+            write_dyn_budget_state(state_file, int(dyn_cfg["tiers"][0][1]))
+            vllm_ek["scheduler_cls"] = (
+                "verl.experimental.teacher_loop.vllm_dyn_budget_scheduler.TeacherVllmDynamicBudgetScheduler"
+            )
+            for replica in replicas:
+                extra_env = getattr(replica, "extra_env_vars", None)
+                if isinstance(extra_env, dict):
+                    extra_env["VERL_TEACHER_DYN_STATE_FILE"] = state_file
+        else:
+            vllm_ek["max_num_batched_tokens"] = int(dyn_cfg["fixed_m"])
     if not raise_kv_floor:
         return
     current = float(vllm_ek.get("gpu_memory_utilization") or getattr(rollout_config, "gpu_memory_utilization", 0) or 0)

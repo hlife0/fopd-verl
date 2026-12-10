@@ -497,6 +497,7 @@ class AgentLoopWorker:
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
         teacher_rect_coordinator: ray.actor.ActorHandle = None,
+        teacher_dyn_config: dict[str, Any] = None,
     ):
         self.config = config
         self.llm_client = llm_client
@@ -524,6 +525,7 @@ class AgentLoopWorker:
                 config=config,
                 teacher_client=teacher_client,
                 rect_coordinator=teacher_rect_coordinator,
+                dyn_budget_config=teacher_dyn_config,
             )
 
         # Load tools once per worker; each trajectory just reuses self.tools.
@@ -1233,9 +1235,14 @@ class AgentLoopManager:
     async def _init_agent_loop_workers(self):
         self.agent_loop_workers = []
         self.teacher_rect_coordinator = None
+        dyn_base_cfg = None
         num_workers = self.rollout_config.agent.num_workers
 
         if is_distillation_enabled(self.config.distillation) and self.config.distillation.teacher_follow:
+            from verl.experimental.teacher_loop.teacher_dynamic_budget import (
+                get_dyn_budget_config_from_env,
+                init_dyn_mmap_file,
+            )
             from verl.experimental.teacher_loop.teacher_rectangle import (
                 TeacherRectangleCoordinator,
                 get_rect_config_from_env,
@@ -1253,11 +1260,32 @@ class AgentLoopManager:
                 self.teacher_rect_coordinator = TeacherRectangleCoordinator.options(
                     name=f"teacher_rect_coord_{uuid4().hex[:8]}"
                 ).remote(**rect_cfg, trace_dir=os.environ.get("FOPD_SAMPLE_TRACE_DIR"))
+            dyn_base_cfg = get_dyn_budget_config_from_env()
+            if dyn_base_cfg is not None:
+                mmap_file = dyn_base_cfg.get("mmap_file") or f"/tmp/fopd-dyn-mmap-{uuid4().hex}.bin"
+                if not os.path.exists(mmap_file):
+                    init_dyn_mmap_file(mmap_file)
+                os.environ["VERL_TEACHER_DYN_MMAP_FILE"] = mmap_file
+                rollout_n = int(getattr(self.config.actor_rollout_ref.rollout, "n", 1) or 1)
+                train_bsz = int(getattr(self.config.data, "train_batch_size", 96) or 96)
+                dyn_base_cfg = {
+                    **dyn_base_cfg,
+                    "mmap_file": mmap_file,
+                    "state_file": os.environ.get("VERL_TEACHER_DYN_STATE_FILE") or dyn_base_cfg.get("state_file"),
+                    "num_workers": num_workers,
+                    "batch_size": train_bsz * rollout_n,
+                    "trace_dir": os.environ.get("FOPD_SAMPLE_TRACE_DIR"),
+                }
 
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
         for i in range(num_workers):
             # Round-robin scheduling over the all nodes
             node_id = node_ids[i % len(node_ids)]
+            extra_worker_kwargs: dict[str, Any] = {}
+            if self.teacher_rect_coordinator is not None:
+                extra_worker_kwargs["teacher_rect_coordinator"] = self.teacher_rect_coordinator
+            if dyn_base_cfg is not None:
+                extra_worker_kwargs["teacher_dyn_config"] = {**dyn_base_cfg, "worker_idx": i}
             self.agent_loop_workers.append(
                 self.agent_loop_workers_class.options(
                     name=f"agent_loop_worker_{i}" + f"_{uuid4().hex[:8]}",
@@ -1269,11 +1297,7 @@ class AgentLoopManager:
                     self.llm_client,
                     self.teacher_client,
                     self.reward_loop_worker_handles,
-                    **(
-                        {"teacher_rect_coordinator": self.teacher_rect_coordinator}
-                        if self.teacher_rect_coordinator is not None
-                        else {}
-                    ),
+                    **extra_worker_kwargs,
                 )
             )
 
