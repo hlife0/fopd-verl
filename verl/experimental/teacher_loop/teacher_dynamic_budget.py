@@ -14,8 +14,8 @@
 """Zero-RPC N_active-aware Teacher dynamic budget pacer backed by local /tmp mmap.
 
 Coordinates multiple AgentLoopWorker processes on a node without any Ray actor RPC:
-- Each worker writes its own cache-aligned 32-byte slot (active unfinished count,
-  registered count, unscored backlog tokens, and ready aligned mid-follow tokens),
+- Each worker writes its own 40-byte slot (active unfinished count, registered count,
+  unscored backlog tokens, ready aligned mid-follow tokens, and in-flight mid-follow tokens),
   recomputed directly from live sequence entries so cancellations cannot leak counts.
 - Global N_active and Backlog are summed across worker slots in nanoseconds.
 - Client mid-follow admission links three controls by active ratio r = N_active / B:
@@ -54,9 +54,9 @@ except ImportError:  # pragma: no cover - Windows fallback uses process-local lo
 
 _MMAP_BYTES = 4096
 _HEADER_BYTES = 256
-_SLOT_STRIDE = 32
-_MAX_WORKERS = (_MMAP_BYTES - _HEADER_BYTES) // _SLOT_STRIDE  # 120 workers
-_SLOT_STRUCT = struct.Struct("<qqqq")
+_SLOT_STRIDE = 40
+_MAX_WORKERS = (_MMAP_BYTES - _HEADER_BYTES) // _SLOT_STRIDE  # 96 workers
+_SLOT_STRUCT = struct.Struct("<qqqqq")
 _TIER_STAT_STRUCT = struct.Struct("<qqqq")
 
 # Header int64 offsets (0 .. 255)
@@ -171,6 +171,7 @@ def get_dyn_budget_config_from_env() -> Optional[dict[str, Any]]:
     max_coalesce_wait_ms = float(os.environ.get("FOPD_DYN_MAX_COALESCE_MS", "200.0"))
     burst_window_ms = float(os.environ.get("FOPD_DYN_BURST_WINDOW_MS", "8.0"))
     tail_low_h_r = float(os.environ.get("FOPD_DYN_TAIL_LOW_H_R", "0.10"))
+    inflight_window = int(os.environ.get("FOPD_DYN_INFLIGHT_WINDOW", "6"))
     return {
         "tiers": [
             [t.r_min, t.m_max, t.d_max, t.h, t.m_min, t.tau_ms]
@@ -184,6 +185,7 @@ def get_dyn_budget_config_from_env() -> Optional[dict[str, Any]]:
         "max_coalesce_wait_s": max_coalesce_wait_ms / 1000.0,
         "burst_window_s": burst_window_ms / 1000.0,
         "tail_low_h_r": tail_low_h_r,
+        "inflight_window": inflight_window,
         "mmap_file": os.environ.get("VERL_TEACHER_DYN_MMAP_FILE"),
         "state_file": os.environ.get("VERL_TEACHER_DYN_STATE_FILE"),
     }
@@ -195,6 +197,7 @@ class _LocalSeqEntry:
     state: StudentTokenState
     scored_seq_len: int = 0
     in_flight_mid: bool = False
+    inflight_mid_tokens: int = 0
     prev_on_change: Optional[Callable[[], None]] = None
 
 
@@ -217,6 +220,7 @@ class DynamicTeacherPacer:
         max_coalesce_wait_s: float = 0.20,
         burst_window_s: float = 0.008,
         tail_low_h_r: float = 0.10,
+        inflight_window: int = 6,
         trace_dir: Optional[str] = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ):
@@ -233,6 +237,7 @@ class DynamicTeacherPacer:
         self.max_coalesce_wait_s = max(0.0, float(max_coalesce_wait_s))
         self.burst_window_ns = max(0, round(float(burst_window_s) * 1e9))
         self.tail_low_h_r = max(0.0, float(tail_low_h_r))
+        self.inflight_window = max(0, int(inflight_window))
         self.trace_dir = trace_dir
         self.state_file = state_file
         self._clock_ns = clock_ns
@@ -306,18 +311,20 @@ class DynamicTeacherPacer:
     def _tier_stat_offset(self, tier_idx: int) -> int:
         return _OFF_TIER_STATS_BASE + tier_idx * 32
 
-    def _sum_worker_slots(self) -> tuple[int, int, int, int]:
+    def _sum_worker_slots(self) -> tuple[int, int, int, int, int]:
         n_active = 0
         n_reg = 0
         backlog = 0
         ready = 0
+        inflight = 0
         for idx in range(self.num_workers):
-            a, r, b, rd = _SLOT_STRUCT.unpack_from(self._mm, self._slot_offset(idx))
+            a, r, b, rd, inf = _SLOT_STRUCT.unpack_from(self._mm, self._slot_offset(idx))
             n_active += a
             n_reg += r
             backlog += b
             ready += rd
-        return n_active, n_reg, backlog, ready
+            inflight += inf
+        return n_active, n_reg, backlog, ready, inflight
 
     def _compute_tier_for_counts(
         self, n_active: int, completion_seen: bool, peak_registered: int
@@ -359,10 +366,10 @@ class DynamicTeacherPacer:
             h_eff = min(h_eff, 64)
         return m_max, d_eff, h_eff, m_min_eff, b_safe, safety_triggered
 
-    def _sync_local_slot(self) -> tuple[int, int, int, int]:
+    def _sync_local_slot(self) -> tuple[int, int, int, int, int]:
         """Recompute this worker's slot directly from ``self._local_seqs`` (leak-free)."""
         # Read current global h so ready_tokens reflects currently eligible mid hops
-        g_active, _, g_backlog, _ = self._sum_worker_slots()
+        g_active, _, g_backlog, _, _ = self._sum_worker_slots()
         comp_seen = bool(self._read_i64(_OFF_COMPLETION_SEEN))
         peak_reg = self._read_i64(_OFF_PEAK_REGISTERED)
         t_idx, tier, r = self._compute_tier_for_counts(g_active, comp_seen, peak_reg)
@@ -372,6 +379,7 @@ class DynamicTeacherPacer:
         local_reg = len(self._local_seqs)
         local_backlog = 0
         local_ready = 0
+        local_inflight = 0
         saw_done = False
 
         for entry in self._local_seqs.values():
@@ -383,7 +391,9 @@ class DynamicTeacherPacer:
                 local_active += 1
             unscored = max(0, seq_len - entry.scored_seq_len)
             local_backlog += unscored
-            if not done and not entry.in_flight_mid:
+            if entry.in_flight_mid:
+                local_inflight += max(0, entry.inflight_mid_tokens)
+            elif not done:
                 sub_len = follow_submit_len(seq_len, False, entry.scored_seq_len, min_hop=h_cur)
                 if sub_len > entry.scored_seq_len:
                     local_ready += sub_len - entry.scored_seq_len
@@ -395,25 +405,33 @@ class DynamicTeacherPacer:
             local_reg,
             local_backlog,
             local_ready,
+            local_inflight,
         )
         if saw_done and not comp_seen:
             with self._header_lock():
                 self._write_i64(_OFF_COMPLETION_SEEN, 1)
                 self._refresh_header_locked(self._clock_ns())
-        return local_active, local_reg, local_backlog, local_ready
+        return local_active, local_reg, local_backlog, local_ready, local_inflight
 
     def _refresh_header_locked(self, now_ns: int) -> dict[str, Any]:
-        n_active, n_reg, backlog, ready = self._sum_worker_slots()
+        n_active, n_reg, backlog, ready, inflight = self._sum_worker_slots()
+        had_work = bool(self._read_i64(_OFF_STEP_HAD_WORK))
+        if n_reg > 0 and not had_work:
+            # Anchor generation-window dwell time at the first sequence registration of this step
+            self._write_i64(_OFF_STEP_HAD_WORK, 1)
+            self._write_i64(_OFF_TIER_ENTER_NS, now_ns)
+            had_work = True
         peak_reg = max(self._read_i64(_OFF_PEAK_REGISTERED), n_reg)
         self._write_i64(_OFF_PEAK_REGISTERED, peak_reg)
-        if n_reg > 0:
-            self._write_i64(_OFF_STEP_HAD_WORK, 1)
         peak_bl = max(self._read_i64(_OFF_PEAK_BACKLOG), backlog)
         self._write_i64(_OFF_PEAK_BACKLOG, peak_bl)
 
         comp_seen = bool(self._read_i64(_OFF_COMPLETION_SEEN))
-        new_tier_idx, tier, r = self._compute_tier_for_counts(n_active, comp_seen, peak_reg)
+        computed_tier_idx, _, r = self._compute_tier_for_counts(n_active, comp_seen, peak_reg)
         old_tier_idx = self._read_i64(_OFF_ACTIVE_TIER)
+        # Within an active step, N_active decays monotonically: keep tier transitions monotonic (0 -> 1 -> 2)
+        new_tier_idx = max(old_tier_idx, computed_tier_idx) if had_work else computed_tier_idx
+        tier = self.tiers[new_tier_idx]
         enter_ns = self._read_i64(_OFF_TIER_ENTER_NS) or now_ns
         if new_tier_idx != old_tier_idx:
             elapsed = max(0, now_ns - enter_ns)
@@ -422,7 +440,7 @@ class DynamicTeacherPacer:
             _TIER_STAT_STRUCT.pack_into(self._mm, off_old, dwell + elapsed, disp, toks, done_d)
             self._write_i64(_OFF_ACTIVE_TIER, new_tier_idx)
             self._write_i64(_OFF_TIER_ENTER_NS, now_ns)
-            if self._read_i64(_OFF_STEP_HAD_WORK):
+            if had_work:
                 self._write_i64(_OFF_TIER_SWITCHES, self._read_i64(_OFF_TIER_SWITCHES) + 1)
 
         m_max, d_eff, h_eff, m_min_eff, b_safe, safety_now = self._effective_controls(
@@ -455,6 +473,7 @@ class DynamicTeacherPacer:
             "n_registered": n_reg,
             "backlog_tokens": backlog,
             "ready_tokens": ready,
+            "inflight_mid_tokens": inflight,
             "r": r,
             "tier_idx": new_tier_idx,
             "tier": tier,
@@ -502,10 +521,11 @@ class DynamicTeacherPacer:
             with self._header_lock():
                 self._refresh_header_locked(self._clock_ns())
 
-    def set_in_flight_mid(self, seq_id: str, in_flight: bool) -> None:
+    def set_in_flight_mid(self, seq_id: str, in_flight: bool, tokens: int = 0) -> None:
         entry = self._local_seqs.get(seq_id)
         if entry is not None:
             entry.in_flight_mid = bool(in_flight)
+            entry.inflight_mid_tokens = max(0, int(tokens)) if in_flight else 0
             self._sync_local_slot()
 
     def record_done_dispatch(self, new_tokens: int) -> None:
@@ -624,6 +644,14 @@ class DynamicTeacherPacer:
             m_max = snap["m_max"]
             d_eff = snap["d_eff"]
             tau_s = snap["tau_s"]
+
+            # Keep PP8 pipeline saturated (inflight_window * M_max) without flooding vLLM's internal
+            # waiting queue with stale mid-follow hops that finished sequences would overtake.
+            if self.inflight_window > 0:
+                max_inflight = self.inflight_window * m_max
+                cur_inflight = snap["inflight_mid_tokens"]
+                if cur_inflight > 0 and cur_inflight + int(new_tokens) > max_inflight:
+                    return False, 0.004
 
             if d_eff >= 1.0:
                 self._write_i64(_OFF_BURST_USED, 0)

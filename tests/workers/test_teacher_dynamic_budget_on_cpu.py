@@ -581,3 +581,103 @@ def test_configure_teacher_follow_replicas_dyn_full_and_dyn_pacer(monkeypatch, t
 def test_invalid_dyn_tiers_rejected(bad_spec):
     with pytest.raises(ValueError):
         parse_dyn_tiers(bad_spec)
+
+
+def test_inflight_window_caps_mid_queue_without_blocking_done_and_resets_interstep_dwell(tmp_path):
+    mmap_path = init_dyn_mmap_file(str(tmp_path / "inflight.bin"))
+    trace_dir = tmp_path / "trace_inflight"
+    now = [1_000_000_000]
+
+    # d_max=1.0 (unthrottled Tier 2 / safety boost), M_max=1024, inflight_window=2 -> cap = 2048 tokens
+    tiers = [
+        [0.50, 1024, 1.00, 256, 0, 30.0],
+        [0.00, 1024, 1.00, 128, 0, 30.0],
+    ]
+    p0 = DynamicTeacherPacer(
+        tiers,
+        mmap_file=mmap_path,
+        worker_idx=0,
+        num_workers=2,
+        batch_size=4,
+        inflight_window=2,
+        trace_dir=str(trace_dir),
+        clock_ns=lambda: now[0],
+    )
+    p1 = DynamicTeacherPacer(
+        tiers,
+        mmap_file=mmap_path,
+        worker_idx=1,
+        num_workers=2,
+        batch_size=4,
+        inflight_window=2,
+        trace_dir=str(trace_dir),
+        clock_ns=lambda: now[0],
+    )
+
+    async def run():
+        # Simulate +12.0s idle gap before Step 1 registers any sequences
+        now[0] += 12_000_000_000
+        states = [StudentTokenState() for _ in range(4)]
+        for idx, st in enumerate(states):
+            st.set_prompt(list(range(32)))
+            st.update_response(list(range(1000)))  # 1032 total -> aligned 1025
+            (p0 if idx % 2 == 0 else p1).register_sequence(f"s{idx}", st)
+
+        # Admit 2 mid-follow hops across workers: 1025 + 1025 = 2050 >= 2 * 1024
+        ok0, _ = p0.try_claim_mid_dispatch(1025)
+        assert ok0
+        p0.set_in_flight_mid("s0", True, 1025)
+
+        ok1, _ = p1.try_claim_mid_dispatch(1025)
+        assert ok1
+        p1.set_in_flight_mid("s1", True, 1025)
+
+        assert p0.snapshot_global_state()["inflight_mid_tokens"] == 2050
+
+        # 3rd mid-follow hop is held on client because 2050 + 1025 > 2048
+        ok2, wait_s = p0.try_claim_mid_dispatch(1025)
+        assert not ok2 and wait_s == pytest.approx(0.004)
+
+        # Finished sequence s3 bypasses inflight_window completely
+        states[3].mark_done()
+        sub3, is_done3 = await asyncio.wait_for(p1.wait_and_admit("s3", states[3], 0), timeout=0.2)
+        assert (sub3, is_done3) == (1032, True)
+
+        # Completing s0's hop frees inflight capacity -> s2 is immediately admitted
+        p0.set_in_flight_mid("s0", False, 0)
+        assert p1.snapshot_global_state()["inflight_mid_tokens"] == 1025
+        ok2_retry, _ = p0.try_claim_mid_dispatch(1025)
+        assert ok2_retry
+
+        # Advance 1.2s in Tier 0, drop to Tier 1, advance 0.8s, and unregister all
+        now[0] += 1_200_000_000
+        states[0].mark_done()
+        states[1].mark_done()
+        p0.snapshot_global_state()
+        now[0] += 800_000_000
+        states[2].mark_done()
+        rec1 = None
+        for idx in range(4):
+            rec1 = (p0 if idx % 2 == 0 else p1).unregister_sequence(f"s{idx}")
+        assert rec1 is not None
+        # Total step 1 dwell is 1.2 + 0.8 = 2.0s (excludes the 12.0s pre-step gap)
+        total_dwell_1 = sum(t["dwell_s"] for t in rec1["tiers"])
+        assert total_dwell_1 == pytest.approx(2.0, abs=0.02)
+
+        # Simulate +15.0s inter-step update_actor + update_weights gap before Step 2
+        now[0] += 15_000_000_000
+        st_next = StudentTokenState()
+        st_next.set_prompt(list(range(32)))
+        p0.register_sequence("step2-s0", st_next)
+        now[0] += 500_000_000
+        st_next.mark_done()
+        rec2 = p0.unregister_sequence("step2-s0")
+        assert rec2 is not None
+        total_dwell_2 = sum(t["dwell_s"] for t in rec2["tiers"])
+        assert total_dwell_2 == pytest.approx(0.5, abs=0.02)
+
+    try:
+        asyncio.run(run())
+    finally:
+        p0.close()
+        p1.close()

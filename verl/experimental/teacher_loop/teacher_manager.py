@@ -666,7 +666,7 @@ class AsyncTeacherLLMServerManager:
                             validation_prefixes.append(list(payload))
                         is_mid = not student_done
                         if is_mid:
-                            dyn_pacer.set_in_flight_mid(request_id, True)
+                            dyn_pacer.set_in_flight_mid(request_id, True, submit_len - scored_before)
                         hop = asyncio.ensure_future(
                             self._follow_forward(
                                 payload,
@@ -679,7 +679,7 @@ class AsyncTeacherLLMServerManager:
                         )
                         if is_mid:
                             hop.add_done_callback(
-                                lambda _task, rid=request_id: dyn_pacer.set_in_flight_mid(rid, False)
+                                lambda _task, rid=request_id: dyn_pacer.set_in_flight_mid(rid, False, 0)
                             )
                         final_seq = None
                         done_wait = None
