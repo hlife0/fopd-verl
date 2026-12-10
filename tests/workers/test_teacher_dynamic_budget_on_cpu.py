@@ -187,7 +187,7 @@ def test_duty_cycle_pacing_interval_and_m_min_coalescing(tmp_path):
         p1.register_sequence("s3", s3)
 
         # Only s0 reaches 513 aligned tokens (< M_min=1024): ready_tokens == 513 < 1024
-        s0.update_response(list(range(500)))  # total 532 -> aligned 513 >= h=512
+        s0.update_response(list(range(485)))  # total 517 -> aligned 32*16 + 1 = 513 >= h=512
         snap = p0.snapshot_global_state()
         assert snap["ready_tokens"] == 513
         waiter = asyncio.create_task(p0.wait_and_admit("s0", s0, 0))
@@ -195,7 +195,7 @@ def test_duty_cycle_pacing_interval_and_m_min_coalescing(tmp_path):
         assert not waiter.done()
 
         # s1 on worker 1 also reaches 513 aligned tokens -> ReadyPool = 1026 >= M_min=1024!
-        s1.update_response(list(range(500)))
+        s1.update_response(list(range(485)))
         sub0, done0 = await asyncio.wait_for(waiter, timeout=0.5)
         sub1, done1 = await asyncio.wait_for(p1.wait_and_admit("s1", s1, 0), timeout=0.5)
         assert (sub0, done0) == (513, False)
