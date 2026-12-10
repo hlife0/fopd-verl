@@ -23,6 +23,8 @@ from verl.experimental.teacher_loop.teacher_rectangle import (
     RectangleQueueCore,
     follow_submit_len_rect,
     get_rect_config_from_env,
+    parse_dynamic_spec,
+    write_rect_state,
 )
 
 
@@ -170,19 +172,20 @@ def test_rectangle_queue_fill_threshold_timeout_and_window_cap():
     assert len(core.in_flight_batches) == 0
 
 
-def test_get_rect_config_from_env(monkeypatch):
+@pytest.mark.parametrize("pp_size", [4, 8])
+def test_get_rect_config_from_env(monkeypatch, pp_size):
     monkeypatch.delenv("FOPD_RECT_B", raising=False)
     monkeypatch.delenv("FOPD_RECT_T", raising=False)
-    assert get_rect_config_from_env(default_pp_size=4) is None
+    assert get_rect_config_from_env(default_pp_size=pp_size) is None
 
     monkeypatch.setenv("FOPD_RECT_B", "4")
     monkeypatch.setenv("FOPD_RECT_T", "512")
     monkeypatch.delenv("FOPD_RECT_WINDOW", raising=False)
-    cfg = get_rect_config_from_env(default_pp_size=4)
+    cfg = get_rect_config_from_env(default_pp_size=pp_size)
     assert cfg == {
         "rect_b": 4,
         "rect_t": 512,
-        "window": 4,
+        "window": pp_size,
         "min_batch_tokens": 256,
         "max_wait_s": 0.02,
         "duty_fraction": 1.0,
@@ -463,3 +466,224 @@ def test_first_hop_scores_shared_prompt_before_using_cache(monkeypatch, rectangl
         assert all(r["hole_fills"] == 0 for r in json.loads(extra["teacher_requests"]))
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("batch, thresholds", [(48, [28, 12]), (48, [0.60, 0.25]), (128, [0.60, 0.25])])
+def test_dynamic_load_tiers_and_peak_reset(batch, thresholds):
+    spec = [
+        [thresholds[0], 2, 256, 512, 75],
+        [thresholds[1], 4, 256, 1024, 100],
+        [0, 4, 512, 2048, 100],
+        [-1, 0, 0, 4096, 100],
+    ]
+    core = RectangleQueueCore(4, 256, dynamic_spec=spec)
+    for i in range(batch):
+        core.register_sequence(str(i))
+        assert core.engine_tokens == 512  # Registration is not the tail phase.
+    assert core.peak_registered == batch
+    assert (core.rect_b, core.rect_t, core.engine_tokens, core.duty_fraction) == (2, 256, 512, 0.75)
+    for active in range(batch - 1, -1, -1):
+        core.mark_sequence_done(str(active))
+        high, low = [batch * x if 0 < x < 1 else x for x in thresholds]
+        expected = 512 if active > high else 1024 if active > low else 2048 if active else 4096
+        assert core.engine_tokens == expected
+        assert core.peak_registered == batch
+    assert core.engine_b == 0 and core.rect_b == batch
+    assert core.tier_switches == 3
+    assert core.duty_fraction == 1 and core._cooldown_until == 0
+    for i in range(batch):
+        core.unregister_sequence(str(i))
+    core.reset_stats()
+    assert core.peak_registered == 0 and core.tier_switches == 0
+
+
+def test_dynamic_backlog_upgrades_only_one_active_tier():
+    core = RectangleQueueCore(
+        4,
+        256,
+        backlog_upgrade_tokens=1000,
+        dynamic_spec=[[2, 1, 64, 256, 100], [0, 2, 128, 512, 100], [-1, 0, 0, 2048, 100]],
+    )
+    for sid in ("a", "b", "c"):
+        core.register_sequence(sid)
+    core.upsert_candidate("a", 17, 2000, False, now=0)
+    assert core.backlog_tokens == 1983 and core.engine_tokens == 512
+    core.select_next_batch(1)  # Past the soft-floor coalescing timeout.
+    # Dispatch reduces the backlog, but does not repeatedly toggle the safety valve.
+    assert core.backlog_tokens == 0
+    core.refresh_budget()
+    assert core.engine_tokens == 512
+    core.mark_sequence_done("c")
+    core.upsert_candidate("b", 0, 4000, False, now=0)
+    assert core.engine_tokens == 512  # Never upgrade an active Student to drain.
+
+
+def test_dynamic_drain_publishes_and_wakes_before_inflight_returns(tmp_path):
+    import asyncio
+
+    async def run():
+        path = tmp_path / "budget.txt"
+        actor, _ = _local_coordinator(
+            rect_b=1,
+            rect_t=64,
+            window=1,
+            min_batch_tokens=0,
+            dynamic_spec=[[0, 1, 64, 256, 50], [-1, 0, 0, 2048, 100]],
+            state_file=str(path),
+        )
+        batch, _ = await actor.acquire_slot("last_student", 0, 100, False)
+        pending = asyncio.create_task(actor.acquire_slot("done_student", 17, 400, True))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        actor.core._cooldown_until = 1e30
+        actor.update_candidate("last_student", 0, 100, True)
+        other, length = await asyncio.wait_for(pending, 0.1)
+        assert length == 400 and other != batch
+        assert path.read_text() == "0 2048\n"
+        assert actor.core._cooldown_until == 0
+        assert len(actor.core.in_flight_batches) == 2
+        assert sum(x["tokens"] for x in actor.core.tier_dispatches.values()) == actor.core.tokens_dispatched
+        actor.cancel_or_release("last_student", batch)
+        actor.cancel_or_release("done_student", other)
+        actor.unregister_sequence("last_student")
+        actor.unregister_sequence("done_student")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overtake", [False, True])
+@pytest.mark.parametrize("uncapped", [False, True])
+def test_dynamic_granted_length_and_finish_without_holes(monkeypatch, overtake, uncapped):
+    import asyncio
+    import json
+
+    from tests.workers.test_teacher_follow_on_cpu import (
+        _assert_matches_oneshot,
+        _CachingTeacher,
+        _follow_manager,
+        _settle,
+    )
+    from verl.experimental.teacher_loop.teacher_follow import StudentTokenState
+
+    spec = [[0, 1, 128, 256, 100], [-1, 0, 0, 2048, 100]]
+    monkeypatch.setenv("FOPD_RECT_B", "1")
+    monkeypatch.setenv("FOPD_RECT_T", "64")  # A stale static cap must not truncate the grant.
+    monkeypatch.setenv("FOPD_RECT_DYNAMIC_SPEC", json.dumps(spec))
+    monkeypatch.setenv("FOPD_RECT_FINAL_UNCAPPED", str(int(uncapped)))
+
+    async def run():
+        actor, handle = _local_coordinator(rect_b=1, rect_t=64, window=1, min_batch_tokens=0, dynamic_spec=spec)
+        teacher = _CachingTeacher(2)
+        manager = _follow_manager(teacher, width=2, overtake=overtake)
+        manager.rect_coordinator = handle
+        state = StudentTokenState()
+        state.set_prompt(list(range(200)))
+        task = asyncio.create_task(manager.compute_teacher_logprobs_follow(state, "r"))
+        await _settle()
+        assert teacher.calls == [("r", 113, 1)]
+        state.update_response(list(range(1000, 1040)))
+        state.mark_done()
+        await _settle()
+        assert actor.core.engine_tokens == 2048  # Completion notification did not wait for the hop.
+        if not overtake:
+            teacher.release("r", 113)
+            await _settle()
+        # With capped overtaking a short final slice may precede the full drain.
+        for _ in range(8):
+            if task.done():
+                break
+            for rid, entries in list(teacher.pending.items()):
+                for entry in list(entries):
+                    teacher.release(rid, len(entry[0]))
+            await _settle()
+        ids, lps, extra = await asyncio.wait_for(task, 1)
+        _assert_matches_oneshot(ids, lps, 240, 2)
+        assert all(r["hole_fills"] == 0 for r in json.loads(extra["teacher_requests"]))
+        assert not actor.core.registered and not actor.core.in_flight_batches
+
+    asyncio.run(run())
+
+
+def test_dynamic_engine_capacity_and_shared_state(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from verl.experimental.teacher_loop.teacher_model import _configure_teacher_follow_replicas
+
+    monkeypatch.setenv("FOPD_RECT_B", "4")
+    monkeypatch.setenv("FOPD_RECT_T", "256")
+    monkeypatch.setenv("FOPD_RECT_DYNAMIC_SPEC", json.dumps([[0, 4, 256, 1024, 100], [-1, 0, 0, 4096, 100]]))
+    monkeypatch.setenv("VERL_TEACHER_RECT_STATE_FILE", str(tmp_path / "budget.txt"))
+    replica = SimpleNamespace(extra_env_vars={})
+    rollout = SimpleNamespace(engine_kwargs={}, gpu_memory_utilization=0.9, full_determinism=True)
+    distill = SimpleNamespace(
+        teacher_follow_min_gpu_memory_utilization=0.75,
+        teacher_follow_priority=True,
+        teacher_follow_max_num_batched_tokens=1024,
+        teacher_follow_async_scheduling=False,
+    )
+    _configure_teacher_follow_replicas([replica], rollout, distill)
+    assert replica.extra_env_vars["VLLM_BATCH_INVARIANT"] == "1"
+    assert rollout.engine_kwargs["vllm"]["max_num_batched_tokens"] == 4096
+    assert replica.extra_env_vars["VERL_TEACHER_RECT_STATE_FILE"] == get_rect_config_from_env()["state_file"]
+    assert (tmp_path / "budget.txt").read_text() == "4 1024\n"
+    monkeypatch.setenv("FOPD_RECT_ENGINE_TOKENS", "1024")
+    with pytest.raises(ValueError, match="every dynamic tier"):
+        _configure_teacher_follow_replicas([replica], rollout, distill)
+
+
+def test_dynamic_scheduler_reads_state_and_restores_both_limits(monkeypatch, tmp_path):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    class Scheduler:
+        def __init__(self):
+            self.max_num_running_reqs = 48
+            self.max_num_scheduled_tokens = 4096
+            self.running = []
+            self.fail = False
+
+        def schedule(self):
+            self.observed = (self.max_num_running_reqs, self.max_num_scheduled_tokens)
+            if self.fail:
+                raise RuntimeError("schedule failed")
+            return self.observed
+
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.sched.scheduler", SimpleNamespace(Scheduler=Scheduler))
+    source = Path(__file__).parents[2] / "verl/experimental/teacher_loop/vllm_rect_scheduler.py"
+    spec = importlib.util.spec_from_file_location("rect_scheduler_test", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    path = tmp_path / "budget.txt"
+    monkeypatch.setenv("VERL_TEACHER_RECT_STATE_FILE", str(path))
+    write_rect_state(str(path), 4, 1024)
+    scheduler = module.TeacherVllmRectangleScheduler()
+    assert scheduler.schedule() == (4, 1024)
+    assert (scheduler.max_num_running_reqs, scheduler.max_num_scheduled_tokens) == (48, 4096)
+    write_rect_state(str(path), 8, 2048)
+    assert scheduler.schedule() == (8, 2048)
+    write_rect_state(str(path), 0, 8192)
+    assert scheduler.schedule() == (48, 4096)
+    write_rect_state(str(path), 2, 512)
+    scheduler.fail = True
+    with pytest.raises(RuntimeError, match="schedule failed"):
+        scheduler.schedule()
+    assert scheduler.observed == (2, 512)
+    assert (scheduler.max_num_running_reqs, scheduler.max_num_scheduled_tokens) == (48, 4096)
+    assert not list(tmp_path.glob("*.tmp-*"))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[]",
+        "[[0,1,16,256,100],[-1,0,0,2048,100]]",
+        "[[0,1,64,256,100],[-1,0,0,2048,50]]",
+        "[[0,1,64,256,100],[0,2,64,256,100],[-1,0,0,2048,100]]",
+    ],
+)
+def test_invalid_dynamic_spec(value):
+    with pytest.raises(ValueError):
+        parse_dynamic_spec(value)

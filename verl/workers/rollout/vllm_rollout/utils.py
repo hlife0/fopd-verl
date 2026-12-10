@@ -230,6 +230,9 @@ class vLLMColocateWorkerExtension:
             verl_seed = os.environ.get("VERL_SEED")
             if verl_seed is not None:
                 enable_full_determinism(seed=int(verl_seed))
+                from verl.utils.vllm.deterministic_norm import install
+
+                install()
 
         # 1. patch for Lora
         VLLMHijack.hijack()

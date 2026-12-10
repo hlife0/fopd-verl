@@ -397,6 +397,7 @@ class AsyncTeacherLLMServerManager:
         last_cached = None
         last_prefill_s = None
         request_log: list[dict[str, Any]] = []
+        validation_prefixes = [] if os.environ.get("FOPD_FOLLOW_VALIDATE") == "1" else None
 
         prioritize_done = self.distillation_config.teacher_follow_priority
         overtake = self.distillation_config.teacher_follow_final_overtakes_mid
@@ -453,6 +454,7 @@ class AsyncTeacherLLMServerManager:
         if rect_coordinator is not None:
             rect_cfg = get_rect_config_from_env()
             rect_t = rect_cfg["rect_t"] if rect_cfg is not None else 0
+            dynamic_rect = bool(rect_cfg and rect_cfg.get("dynamic_spec"))
             await rect_coordinator.register_sequence.remote(request_id)
             try:
                 while True:
@@ -493,7 +495,7 @@ class AsyncTeacherLLMServerManager:
 
                         updater = asyncio.create_task(_push_updates(len(seq), student_done))
                         try:
-                            batch_id, _ = await rect_coordinator.acquire_slot.remote(
+                            batch_id, granted_len = await rect_coordinator.acquire_slot.remote(
                                 request_id, acc.scored_seq_len, len(seq), student_done
                             )
                         except BaseException:
@@ -513,6 +515,12 @@ class AsyncTeacherLLMServerManager:
                             fresh_seq = state.snapshot()
                             fresh_done = state.student_done
                             submit_len = follow_submit_len_rect(len(fresh_seq), fresh_done, acc.scored_seq_len, rect_t)
+                            if dynamic_rect:
+                                # The coordinator's current T is authoritative.
+                                # Static mode retains its existing fresh-snapshot behavior.
+                                submit_len = min(len(fresh_seq), granted_len)
+                                if fresh_done and os.environ.get("FOPD_RECT_FINAL_UNCAPPED") == "1":
+                                    submit_len = len(fresh_seq)
                             if submit_len <= acc.scored_seq_len:
                                 submit_len = avail_len
                                 fresh_seq = seq
@@ -524,6 +532,8 @@ class AsyncTeacherLLMServerManager:
                             submit_ts = time.time()
                             gate_wait_s = submit_ts - wait_start
                             payload = fresh_seq[:submit_len]
+                            if validation_prefixes is not None:
+                                validation_prefixes.append(list(payload))
                             hop = asyncio.ensure_future(
                                 self._follow_forward(
                                     payload,
@@ -537,9 +547,15 @@ class AsyncTeacherLLMServerManager:
                             done_wait = None
                             final_seq = None
                             try:
-                                if overtake and not fresh_done:
+                                if (overtake or dynamic_rect) and not fresh_done:
                                     done_wait = asyncio.ensure_future(state.done.wait())
                                     await asyncio.wait({hop, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                                if dynamic_rect and state.student_done:
+                                    # Notify even if this hop has already scored the final
+                                    # prefix or overtaking is off: drain must not await a reply.
+                                    await rect_coordinator.update_candidate.remote(
+                                        request_id, acc.scored_seq_len, len(state.snapshot()), True
+                                    )
                                 if not hop.done() and state.student_done and overtake:
                                     final_snapshot = state.snapshot()
                                     final_len = follow_submit_len_rect(
@@ -642,6 +658,8 @@ class AsyncTeacherLLMServerManager:
                     gate_wait_s = submit_ts - gate_wait_since if gate_wait_since is not None else 0.0
                     gate_wait_since = None
                     payload = seq[:submit_len]
+                    if validation_prefixes is not None:
+                        validation_prefixes.append(list(payload))
                     hop = asyncio.ensure_future(
                         self._follow_forward(
                             payload,
@@ -735,6 +753,9 @@ class AsyncTeacherLLMServerManager:
                 "p99_abs": torch.quantile(delta, 0.99).item(),
                 "max_abs": delta.max().item(),
                 "oneshot_cached_tokens": check_extra.get("num_cached_tokens"),
+                "submitted_prefixes_match_final": all(
+                    prefix == state.snapshot()[: len(prefix)] for prefix in validation_prefixes
+                ),
             }
             if report["max_abs"] > 0.1:
                 repeat_ids, repeat_lps, _ = await self.compute_teacher_logprobs_single(

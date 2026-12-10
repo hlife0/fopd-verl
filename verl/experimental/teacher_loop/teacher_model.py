@@ -15,10 +15,11 @@
 import asyncio
 import logging
 import os
+from uuid import uuid4
 
 from omegaconf import DictConfig, OmegaConf
 
-from verl.experimental.teacher_loop.teacher_rectangle import get_rect_config_from_env
+from verl.experimental.teacher_loop.teacher_rectangle import get_rect_config_from_env, write_rect_state
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.ray_utils import auto_await
@@ -46,6 +47,12 @@ def _configure_teacher_follow_replicas(replicas, rollout_config, distillation_co
     """
     for replica in replicas:
         replica.teacher_follow = True
+        # Set before the Ray server imports vLLM, not only in server.__init__:
+        # vLLM may cache environment-dependent backend decisions during import.
+        if getattr(rollout_config, "full_determinism", False):
+            extra_env = getattr(replica, "extra_env_vars", None)
+            if isinstance(extra_env, dict):
+                extra_env["VLLM_BATCH_INVARIANT"] = "1"
     min_util = float(distillation_config.teacher_follow_min_gpu_memory_utilization)
     engine_kwargs = getattr(rollout_config, "engine_kwargs", None)
     if engine_kwargs is None:
@@ -70,15 +77,26 @@ def _configure_teacher_follow_replicas(replicas, rollout_config, distillation_co
         vllm_ek["async_scheduling"] = False
     rect_cfg = get_rect_config_from_env()
     if rect_cfg is not None:
-        vllm_ek["max_num_batched_tokens"] = int(
-            os.environ.get("FOPD_RECT_ENGINE_TOKENS") or (rect_cfg["rect_b"] * rect_cfg["rect_t"])
-        )
+        dynamic = rect_cfg.get("dynamic_spec")
+        capacity = max(row[3] for row in dynamic) if dynamic else rect_cfg["rect_b"] * rect_cfg["rect_t"]
+        vllm_ek["max_num_batched_tokens"] = int(os.environ.get("FOPD_RECT_ENGINE_TOKENS") or capacity)
+        if dynamic:
+            if vllm_ek["max_num_batched_tokens"] < capacity:
+                raise ValueError("FOPD_RECT_ENGINE_TOKENS must cover every dynamic tier, including drain")
+            # Teacher and AgentLoop managers are constructed in this process,
+            # in that order. Pass the same local path explicitly to both actors.
+            state_file = rect_cfg.get("state_file") or f"/tmp/fopd-rect-state-{uuid4().hex}.txt"
+            os.environ["VERL_TEACHER_RECT_STATE_FILE"] = state_file
+            initial = min((row for row in dynamic if row[0] >= 0), key=lambda row: row[3])
+            write_rect_state(state_file, initial[1], initial[3])
         vllm_ek["async_scheduling"] = False
         vllm_ek["scheduler_cls"] = "verl.experimental.teacher_loop.vllm_rect_scheduler.TeacherVllmRectangleScheduler"
         for replica in replicas:
             extra_env = getattr(replica, "extra_env_vars", None)
             if isinstance(extra_env, dict):
                 extra_env["VERL_TEACHER_RECT_B"] = str(rect_cfg["rect_b"])
+                if dynamic:
+                    extra_env["VERL_TEACHER_RECT_STATE_FILE"] = state_file
     if not raise_kv_floor:
         return
     current = float(vllm_ek.get("gpu_memory_utilization") or getattr(rollout_config, "gpu_memory_utilization", 0) or 0)

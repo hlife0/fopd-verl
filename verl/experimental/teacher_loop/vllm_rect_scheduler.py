@@ -30,15 +30,36 @@ class TeacherVllmRectangleScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._rect_b = int(os.environ.get("VERL_TEACHER_RECT_B") or 0)
         self._orig_max_num_running_reqs = self.max_num_running_reqs
+        self._orig_max_num_scheduled_tokens = self.max_num_scheduled_tokens
+        self._rect_tokens = self.max_num_scheduled_tokens
+        self._state_file = os.environ.get("VERL_TEACHER_RECT_STATE_FILE")
+        self._state_mtime_ns = None
+        if self._state_file:
+            self._read_budget()  # Initial state must exist before the engine starts.
         logger.warning(
             "TeacherVllmRectangleScheduler active: rect_b=%d orig_max_num_running_reqs=%d",
             self._rect_b,
             self._orig_max_num_running_reqs,
         )
 
+    def _read_budget(self):
+        stat = os.stat(self._state_file)
+        # Atomic replacement can happen within one filesystem timestamp tick.
+        modified = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+        if modified != self._state_mtime_ns:
+            with open(self._state_file, encoding="utf-8") as stream:
+                b, tokens = map(int, stream.read().split())
+            if b < 0 or tokens < 256:
+                raise ValueError("Invalid dynamic Teacher rectangle state")
+            self._rect_b, self._rect_tokens = b, tokens
+            self._state_mtime_ns = modified
+
     def schedule(self, *args, **kwargs):
-        if self._rect_b <= 0:
-            return super().schedule(*args, **kwargs)
+        if self._state_file:
+            try:
+                self._read_budget()
+            except (OSError, ValueError):
+                logger.exception("Cannot read Teacher rectangle state; retaining last valid budget")
 
         orig_max = self._orig_max_num_running_reqs
         current_step = getattr(self, "current_step", 0)
@@ -55,9 +76,15 @@ class TeacherVllmRectangleScheduler(Scheduler):
                 )
             )
         )
-        admit_allowance = max(0, self._rect_b - eligible_running)
-        self.max_num_running_reqs = min(orig_max, len(self.running) + admit_allowance)
+        if self._rect_b > 0:
+            admit_allowance = max(0, self._rect_b - eligible_running)
+            self.max_num_running_reqs = min(orig_max, len(self.running) + admit_allowance)
+        else:
+            self.max_num_running_reqs = orig_max
+        if self._state_file:
+            self.max_num_scheduled_tokens = min(self._orig_max_num_scheduled_tokens, max(256, self._rect_tokens))
         try:
             return super().schedule(*args, **kwargs)
         finally:
             self.max_num_running_reqs = orig_max
+            self.max_num_scheduled_tokens = self._orig_max_num_scheduled_tokens

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -33,6 +34,48 @@ from typing import Any, Optional
 import ray
 
 from verl.experimental.teacher_loop.teacher_follow import FOLLOW_KV_BLOCK_SIZE, follow_submit_len
+
+
+def parse_dynamic_spec(value: str) -> list[tuple[float, int, int, int, float]]:
+    """JSON rows: [min_active, B, T, engine_tokens, duty_pct].
+
+    Thresholds in (0, 1) are fractions of this step's peak registered count;
+    other nonnegative thresholds are absolute integers. Zero covers all active
+    students; -1 is the mandatory drain row. Drain B=0 means no engine width cap,
+    and T=0 submits the whole remaining prefix. No hardware sizes are assumed.
+    """
+    rows = json.loads(value)
+    if not isinstance(rows, list) or len(rows) < 2:
+        raise ValueError("Dynamic rectangle needs active and drain rows")
+    result = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 5:
+            raise ValueError("Dynamic rows must be [min_active, B, T, engine_tokens, duty_pct]")
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in row):
+            raise ValueError("Dynamic row values must be finite numbers")
+        threshold, b, t, tokens, duty = row
+        if threshold < 0 and threshold != -1 or threshold >= 1 and int(threshold) != threshold:
+            raise ValueError("min_active must be -1, an integer count, or a fraction in (0, 1)")
+        if any(int(x) != x for x in (b, t, tokens)) or b < 0 or tokens < 256 or not 0 <= duty <= 100:
+            raise ValueError("Invalid dynamic rectangle budget")
+        if threshold == -1:
+            if t != 0 and t < FOLLOW_KV_BLOCK_SIZE + 1 or duty != 100:
+                raise ValueError("Drain requires T=0 or T>=17 and duty=100")
+        elif b == 0 or t < FOLLOW_KV_BLOCK_SIZE + 1:
+            raise ValueError("Active tiers require B>0 and T>=17")
+        result.append((float(threshold), int(b), int(t), int(tokens), float(duty)))
+    thresholds = [r[0] for r in result]
+    if len(set(thresholds)) != len(thresholds) or 0 not in thresholds or -1 not in thresholds:
+        raise ValueError("Dynamic thresholds must be unique and include 0 (active) and -1 (drain)")
+    return result
+
+
+def write_rect_state(path: str, b: int, tokens: int) -> None:
+    """Publish the local engine budget without exposing a partially written row."""
+    temporary = f"{path}.tmp-{os.getpid()}"
+    with open(temporary, "w", encoding="utf-8") as stream:
+        stream.write(f"{b} {tokens}\n")
+    os.replace(temporary, path)
 
 
 def get_rect_config_from_env(default_pp_size: int = 1) -> Optional[dict[str, Any]]:
@@ -52,7 +95,7 @@ def get_rect_config_from_env(default_pp_size: int = 1) -> Optional[dict[str, Any
     min_batch_tokens = int(os.environ.get("FOPD_RECT_MIN_BATCH_TOKENS") or 256)
     max_wait_ms = float(os.environ.get("FOPD_RECT_MAX_WAIT_MS") or 20.0)
     duty_fraction = float(os.environ.get("FOPD_RECT_DUTY_PCT", "100")) / 100
-    return {
+    config = {
         "rect_b": rect_b,
         "rect_t": rect_t,
         "window": window,
@@ -60,6 +103,13 @@ def get_rect_config_from_env(default_pp_size: int = 1) -> Optional[dict[str, Any
         "max_wait_s": max_wait_ms / 1000.0,
         "duty_fraction": duty_fraction,
     }
+    if spec := os.environ.get("FOPD_RECT_DYNAMIC_SPEC"):
+        config.update(
+            dynamic_spec=parse_dynamic_spec(spec),
+            backlog_upgrade_tokens=int(os.environ.get("FOPD_RECT_BACKLOG_UPGRADE_TOKENS") or 0),
+            state_file=os.environ.get("VERL_TEACHER_RECT_STATE_FILE"),
+        )
+    return config
 
 
 def follow_submit_len_rect(
@@ -112,6 +162,8 @@ class RectangleQueueCore:
         min_batch_tokens: int = 256,
         max_wait_s: float = 0.02,
         duty_fraction: float = 1.0,
+        dynamic_spec: Optional[list] = None,
+        backlog_upgrade_tokens: int = 0,
     ):
         self.rect_b = max(int(rect_b), 1)
         self.rect_t = max(int(rect_t), 1)
@@ -121,6 +173,10 @@ class RectangleQueueCore:
         self.duty_fraction = float(duty_fraction)
         if not 0 <= self.duty_fraction <= 1:
             raise ValueError("Teacher rectangle duty fraction must be between 0 and 1")
+        self.dynamic_spec = parse_dynamic_spec(json.dumps(dynamic_spec)) if dynamic_spec else []
+        self.backlog_upgrade_tokens = max(0, int(backlog_upgrade_tokens))
+        self.engine_b = self.rect_b
+        self.engine_tokens = self.rect_b * self.rect_t
 
         self.registered: dict[str, bool] = {}  # seq_id -> student_done
         self.waiting: dict[str, _Candidate] = {}
@@ -129,6 +185,13 @@ class RectangleQueueCore:
         self.reset_stats()
 
     def reset_stats(self) -> None:
+        self.peak_registered = len(self.registered)
+        self._student_completion_seen = False
+        self.tier_index: Optional[int] = None
+        self._upgraded_base: Optional[int] = None
+        self.tier_switches = 0
+        self.tier_dispatches: dict[str, dict[str, int]] = {}
+        self.tier_transitions: list[dict[str, Any]] = []
         self._burst_start: Optional[float] = None
         self._burst_remaining = self.rect_b * self.window
         self._cooldown_until = 0.0
@@ -143,13 +206,91 @@ class RectangleQueueCore:
     def num_unfinished_registered(self) -> int:
         return sum(1 for done in self.registered.values() if not done)
 
+    @property
+    def backlog_tokens(self) -> int:
+        return sum(max(0, c.seq_len - c.scored_seq_len) for c in self.waiting.values())
+
+    def refresh_budget(self) -> None:
+        if not self.dynamic_spec:
+            return
+        active = self.num_unfinished_registered
+        backlog = self.backlog_tokens
+        ordered = sorted(
+            range(len(self.dynamic_spec)),
+            key=lambda i: (
+                self.dynamic_spec[i][0] * self.peak_registered
+                if 0 < self.dynamic_spec[i][0] < 1
+                else self.dynamic_spec[i][0]
+            ),
+            reverse=True,
+        )
+        base_pos = next(
+            pos
+            for pos, i in enumerate(ordered)
+            if active
+            > (
+                self.dynamic_spec[i][0] * self.peak_registered
+                if 0 < self.dynamic_spec[i][0] < 1
+                else self.dynamic_spec[i][0]
+            )
+        )
+        # Registration arrives as separate RPCs. Until the first completion,
+        # this is batch admission, not a genuine low-load tail. Protect it with
+        # the highest-load tier instead of ramping through the sprint tiers.
+        if active and not self._student_completion_seen:
+            base_pos = 0
+        base = ordered[base_pos]
+        if self._upgraded_base != base:
+            self._upgraded_base = None
+        if active and self.backlog_upgrade_tokens and backlog > self.backlog_upgrade_tokens:
+            # Keep the safety upgrade until the next load tier. This prevents
+            # dispatches crossing the same backlog threshold from chattering.
+            self._upgraded_base = base
+        index = base
+        if self._upgraded_base == base and base_pos + 1 < len(ordered) - 1:
+            index = ordered[base_pos + 1]  # Never enter drain while Student is active.
+        _, b, t, tokens, duty = self.dynamic_spec[index]
+        self.engine_b, self.engine_tokens = b, tokens
+        width = b or max(1, self.peak_registered, len(self.registered))
+        if index != self.tier_index:
+            if self.tier_index is not None:
+                self.tier_switches += 1
+            self.tier_index = index
+            self.rect_b, self.rect_t, self.duty_fraction = width, t, duty / 100
+            self._cooldown_until = 0.0
+            self._burst_start = None
+            self._burst_remaining = max(0, width * self.window - sum(map(len, self.in_flight_batches.values())))
+            self.tier_transitions.append(
+                {
+                    "ts": time.time(),
+                    "tier": index,
+                    "n_active": active,
+                    "peak_registered": self.peak_registered,
+                    "backlog_tokens": backlog,
+                    "b": b,
+                    "t": t,
+                    "engine_tokens": tokens,
+                    "duty_pct": duty,
+                }
+            )
+        if active == 0:
+            self._cooldown_until = 0.0
+            self._burst_remaining = width * self.window
+
     def register_sequence(self, seq_id: str) -> None:
         self.registered.setdefault(seq_id, False)
+        self.peak_registered = max(self.peak_registered, len(self.registered))
+        self.refresh_budget()
 
     def mark_sequence_done(self, seq_id: str) -> None:
+        self._student_completion_seen = True
         self.registered[seq_id] = True
+        self.peak_registered = max(self.peak_registered, len(self.registered))
+        self.refresh_budget()
 
     def unregister_sequence(self, seq_id: str) -> None:
+        if seq_id in self.registered:
+            self._student_completion_seen = True
         self.registered.pop(seq_id, None)
         self.waiting.pop(seq_id, None)
         for batch_id in list(self.in_flight_batches):
@@ -159,6 +300,7 @@ class RectangleQueueCore:
                 if not members:
                     del self.in_flight_batches[batch_id]
         self._finish_burst_if_idle(time.monotonic())
+        self.refresh_budget()
 
     def upsert_candidate(
         self,
@@ -181,15 +323,18 @@ class RectangleQueueCore:
             student_done=bool(student_done),
             enqueue_ts=enqueue_ts,
         )
+        self.refresh_budget()
 
     def remove_candidate(self, seq_id: str) -> None:
         self.waiting.pop(seq_id, None)
+        self.refresh_budget()
 
     def select_next_batch(self, now: float) -> tuple[Optional[int], list[tuple[str, int]], Optional[float]]:
         """Greedily pick up to ``rect_b`` sequences if window and fill/timeout conditions allow.
 
         Returns ``(batch_id, [(seq_id, submit_len), ...], retry_after_s)``.
         """
+        self.refresh_budget()
         valid: list[tuple[_Candidate, int, int]] = []
         for cand in self.waiting.values():
             submit_len = follow_submit_len_rect(cand.seq_len, cand.student_done, cand.scored_seq_len, self.rect_t)
@@ -260,6 +405,13 @@ class RectangleQueueCore:
         self.batches_dispatched += 1
         self.reqs_dispatched += len(chosen)
         self.tokens_dispatched += batch_tokens
+        if self.dynamic_spec:
+            counts = self.tier_dispatches.setdefault(
+                str(self.tier_index), {"dispatches": 0, "requests": 0, "tokens": 0}
+            )
+            counts["dispatches"] += 1
+            counts["requests"] += len(chosen)
+            counts["tokens"] += batch_tokens
         if has_done:
             self.done_batches += 1
         elif filled:
@@ -279,6 +431,7 @@ class RectangleQueueCore:
 
     def release_slot(self, batch_id: int, seq_id: str, now: Optional[float] = None) -> bool:
         """Release one sequence's slot in ``batch_id``. Returns True if the batch is now empty."""
+        self.refresh_budget()
         members = self.in_flight_batches.get(batch_id)
         if members is None:
             return False
@@ -310,6 +463,19 @@ class RectangleQueueCore:
             "in_flight_batches": len(self.in_flight_batches),
             "in_flight_sequences": sum(len(v) for v in self.in_flight_batches.values()),
             "waiting_seqs": len(self.waiting),
+            **(
+                {
+                    "peak_registered": self.peak_registered,
+                    "n_active": self.num_unfinished_registered,
+                    "backlog_tokens": self.backlog_tokens,
+                    "dynamic_spec": self.dynamic_spec,
+                    "tier_switches": self.tier_switches,
+                    "tier_dispatches": self.tier_dispatches,
+                    "tier_transitions": self.tier_transitions,
+                }
+                if self.dynamic_spec
+                else {}
+            ),
         }
 
 
@@ -326,6 +492,9 @@ class TeacherRectangleCoordinator:
         max_wait_s: float = 0.02,
         trace_dir: Optional[str] = None,
         duty_fraction: float = 1.0,
+        dynamic_spec: Optional[list] = None,
+        backlog_upgrade_tokens: int = 0,
+        state_file: Optional[str] = None,
     ):
         self.core = RectangleQueueCore(
             rect_b=rect_b,
@@ -334,7 +503,11 @@ class TeacherRectangleCoordinator:
             min_batch_tokens=min_batch_tokens,
             max_wait_s=max_wait_s,
             duty_fraction=duty_fraction,
+            dynamic_spec=dynamic_spec,
+            backlog_upgrade_tokens=backlog_upgrade_tokens,
         )
+        self.state_file = state_file
+        self._published_budget = None
         self.trace_dir = trace_dir
         self._waiters: dict[str, asyncio.Future[tuple[int, int]]] = {}
         self._retry_handle: Optional[asyncio.TimerHandle] = None
@@ -382,6 +555,8 @@ class TeacherRectangleCoordinator:
         self._cancel_retry_timer()
         now = time.monotonic()
         while True:
+            self.core.refresh_budget()
+            self._publish_budget()
             batch_id, chosen, retry_after = self.core.select_next_batch(now)
             if batch_id is None:
                 if retry_after is not None:
@@ -398,6 +573,19 @@ class TeacherRectangleCoordinator:
     def register_sequence(self, seq_id: str) -> None:
         self.core.register_sequence(seq_id)
         self._update_drain_mode()
+        self._publish_budget()
+
+    def _publish_budget(self) -> None:
+        if not self.core.dynamic_spec or not self.state_file:
+            return
+        budget = (self.core.engine_b, self.core.engine_tokens)
+        if budget != self._published_budget:
+            write_rect_state(self.state_file, *budget)
+            self._published_budget = budget
+
+    def mark_sequence_done(self, seq_id: str) -> None:
+        self.core.mark_sequence_done(seq_id)
+        self._pump()
 
     def unregister_sequence(self, seq_id: str) -> None:
         fut = self._waiters.pop(seq_id, None)
