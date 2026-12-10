@@ -532,6 +532,18 @@ def test_vllm_dyn_budget_scheduler_updates_tokens_without_capping_running_reqs(m
     assert sched.observed == (96, 768)
     assert (sched.max_num_running_reqs, sched.max_num_scheduled_tokens) == (96, 2048)
 
+    # Priority-0 urgent student_done prefill bypasses lower M_max (768) and gets full 2048 engine budget
+    sched.fail = False
+    sched.waiting = [SimpleNamespace(priority=1)]
+    assert sched.schedule() == (96, 768)
+    sched.waiting = [SimpleNamespace(priority=0)]
+    assert sched.schedule() == (96, 2048)
+    sched.waiting = []
+    sched.running = [SimpleNamespace(priority=0, num_computed_tokens=1024, num_prompt_tokens=1800)]
+    assert sched.schedule() == (96, 2048)
+    sched.running = [SimpleNamespace(priority=0, num_computed_tokens=1800, num_prompt_tokens=1800)]
+    assert sched.schedule() == (96, 768)
+
 
 def test_configure_teacher_follow_replicas_dyn_full_and_dyn_pacer(monkeypatch, tmp_path):
     tiers = [[0.625, 1024, 0.30, 512, 1024, 35.0], [0.25, 1280, 0.65, 256, 960, 43.0], [0.0, 2048, 1.0, 128, 0, 55.0]]
@@ -681,3 +693,65 @@ def test_inflight_window_caps_mid_queue_without_blocking_done_and_resets_interst
     finally:
         p0.close()
         p1.close()
+
+
+def test_done_dispatch_charges_duty_budget_while_remaining_zero_blocking(tmp_path):
+    mmap_path = init_dyn_mmap_file(str(tmp_path / "charge_done.bin"))
+    now = [2_000_000_000]
+    # M_max=2048, d_max=0.50, tau_ms=50.0 -> 2048 done tokens consume 50ms / 0.50 = 100ms duty window
+    tiers = [[0.0, 2048, 0.50, 256, 0, 50.0]]
+    pacer = DynamicTeacherPacer(
+        tiers,
+        mmap_file=mmap_path,
+        worker_idx=0,
+        num_workers=1,
+        batch_size=4,
+        b_safe_max=500000,
+        charge_done_tokens=True,
+        clock_ns=lambda: now[0],
+    )
+
+    async def run():
+        s_done = StudentTokenState()
+        s_done.set_prompt(list(range(48)))
+        s_mid = StudentTokenState()
+        s_mid.set_prompt(list(range(48)))
+        pacer.register_sequence("done_seq", s_done)
+        pacer.register_sequence("mid_seq", s_mid)
+
+        # Small <64-token streaming chunks do not lose exact visibility on snapshot_global_state or mark_done
+        s_mid.update_response(list(range(20)))
+        assert pacer.snapshot_global_state()["backlog_tokens"] == 48 + 68
+
+        # Finish done_seq with 2048 total tokens: dispatches immediately with zero wait AND sets 100ms mid cooldown
+        s_done.update_response(list(range(2000)))
+        s_done.mark_done()
+        sub_done, is_done = await asyncio.wait_for(pacer.wait_and_admit("done_seq", s_done, 0), timeout=0.2)
+        assert (sub_done, is_done) == (2048, True)
+        pacer.update_scored_len("done_seq", 2048)
+
+        # Subsequent mid-follow hop sees the 100ms cooldown from done_seq's GPU work
+        now[0] += 20_000_000  # +20ms: ~80ms cooldown remaining
+        ok_mid, wait_s = pacer.try_claim_mid_dispatch(513)
+        assert not ok_mid and 0.070 <= wait_s <= 0.085
+
+        # A second finished sequence STILL dispatches immediately despite active cooldown
+        s_done2 = StudentTokenState()
+        s_done2.set_prompt(list(range(100)))
+        s_done2.mark_done()
+        pacer.register_sequence("done_seq2", s_done2)
+        sub_done2, is_done2 = await asyncio.wait_for(pacer.wait_and_admit("done_seq2", s_done2, 0), timeout=0.2)
+        assert (sub_done2, is_done2) == (100, True)
+
+        # Advance past cooldown (+90ms) -> mid-follow resumes normally
+        now[0] += 90_000_000
+        ok_mid2, _ = pacer.try_claim_mid_dispatch(513)
+        assert ok_mid2
+
+        for sid in ("done_seq", "mid_seq", "done_seq2"):
+            pacer.unregister_sequence(sid)
+
+    try:
+        asyncio.run(run())
+    finally:
+        pacer.close()

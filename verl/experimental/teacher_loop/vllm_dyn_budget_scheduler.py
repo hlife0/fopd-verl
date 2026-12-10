@@ -57,13 +57,27 @@ class TeacherVllmDynamicBudgetScheduler(Scheduler):
             self._dyn_tokens = tokens
             self._state_sig = sig
 
+    def _has_urgent_priority0_prefill(self) -> bool:
+        for req in getattr(self, "waiting", ()):
+            if getattr(req, "priority", 1) == 0:
+                return True
+        for req in getattr(self, "running", ()):
+            if getattr(req, "priority", 1) == 0 and (
+                getattr(req, "num_computed_tokens", 0) < getattr(req, "num_prompt_tokens", 0)
+            ):
+                return True
+        return False
+
     def schedule(self, *args, **kwargs):
         if self._state_file:
             try:
                 self._read_budget()
             except (OSError, ValueError):
                 logger.exception("Cannot read Teacher dynamic budget state; retaining last valid M_max")
-            self.max_num_scheduled_tokens = min(self._orig_max_num_scheduled_tokens, max(256, self._dyn_tokens))
+            if self._has_urgent_priority0_prefill():
+                self.max_num_scheduled_tokens = self._orig_max_num_scheduled_tokens
+            else:
+                self.max_num_scheduled_tokens = min(self._orig_max_num_scheduled_tokens, max(256, self._dyn_tokens))
         try:
             return super().schedule(*args, **kwargs)
         finally:

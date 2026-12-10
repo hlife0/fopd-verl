@@ -690,7 +690,7 @@ class AsyncTeacherLLMServerManager:
                             if not hop.done() and state.student_done and overtake:
                                 final_seq = state.snapshot()
                                 if len(final_seq) > len(payload):
-                                    dyn_pacer.record_done_dispatch(len(final_seq) - acc.scored_seq_len)
+                                    dyn_pacer.record_done_dispatch(len(final_seq) - len(payload))
                                     final_priority = follow_request_priority(True, prioritize_done)
                                     final_submit_ts = time.time()
                                     final_extra = await self._follow_forward(

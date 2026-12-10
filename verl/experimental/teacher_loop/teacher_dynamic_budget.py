@@ -81,15 +81,17 @@ _OFF_TIER_STATS_BASE = 128  # 3 tiers * 32 bytes = 96 bytes (128 .. 224)
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
 _PROCESS_LOCKS_GUARD = threading.Lock()
 
-# Default H800 Phase-0 calibrated 3-tier specification (Job 863351, dgx-38):
+# Default H800 real-4K trace-calibrated 3-tier specification (Job 863351, dgx-38):
 # [r_min, m_max, d_max, h, m_min, tau_ms]
 DEFAULT_DYN_TIERS: list[list[float]] = [
-    [0.625, 1024, 0.30, 512, 1024, 30.0],
-    [0.250, 1536, 0.65, 256, 1152, 42.0],
-    [0.000, 2048, 1.00, 128, 0, 54.0],
+    [0.6875, 1024, 0.25, 512, 1024, 28.0],
+    [0.3750, 2048, 0.65, 256, 1536, 54.0],
+    [0.0000, 2048, 1.00, 64, 0, 54.0],
 ]
-DEFAULT_B_SAFE_MAX = 143360
-DEFAULT_B_SAFE_FLOOR = 57344
+DEFAULT_B_SAFE_MAX = 155648
+DEFAULT_B_SAFE_FLOOR = 49152
+_SYNC_RESP_STRIDE = 64
+_MAX_DONE_COOLDOWN_HORIZON_S = 0.35
 
 
 @dataclass(frozen=True)
@@ -172,6 +174,7 @@ def get_dyn_budget_config_from_env() -> Optional[dict[str, Any]]:
     burst_window_ms = float(os.environ.get("FOPD_DYN_BURST_WINDOW_MS", "8.0"))
     tail_low_h_r = float(os.environ.get("FOPD_DYN_TAIL_LOW_H_R", "0.10"))
     inflight_window = int(os.environ.get("FOPD_DYN_INFLIGHT_WINDOW", "6"))
+    charge_done_tokens = os.environ.get("FOPD_DYN_CHARGE_DONE", "1") != "0"
     return {
         "tiers": [
             [t.r_min, t.m_max, t.d_max, t.h, t.m_min, t.tau_ms]
@@ -186,6 +189,7 @@ def get_dyn_budget_config_from_env() -> Optional[dict[str, Any]]:
         "burst_window_s": burst_window_ms / 1000.0,
         "tail_low_h_r": tail_low_h_r,
         "inflight_window": inflight_window,
+        "charge_done_tokens": charge_done_tokens,
         "mmap_file": os.environ.get("VERL_TEACHER_DYN_MMAP_FILE"),
         "state_file": os.environ.get("VERL_TEACHER_DYN_STATE_FILE"),
     }
@@ -198,6 +202,8 @@ class _LocalSeqEntry:
     scored_seq_len: int = 0
     in_flight_mid: bool = False
     inflight_mid_tokens: int = 0
+    last_synced_resp_len: int = 0
+    last_synced_done: bool = False
     prev_on_change: Optional[Callable[[], None]] = None
 
 
@@ -221,6 +227,7 @@ class DynamicTeacherPacer:
         burst_window_s: float = 0.008,
         tail_low_h_r: float = 0.10,
         inflight_window: int = 6,
+        charge_done_tokens: bool = True,
         trace_dir: Optional[str] = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ):
@@ -238,6 +245,9 @@ class DynamicTeacherPacer:
         self.burst_window_ns = max(0, round(float(burst_window_s) * 1e9))
         self.tail_low_h_r = max(0.0, float(tail_low_h_r))
         self.inflight_window = max(0, int(inflight_window))
+        self.charge_done_tokens = bool(charge_done_tokens)
+        self._max_tier_m = max(t.m_max for t in self.tiers) if self.dynamic_engine_m else (self.fixed_m or self.tiers[-1].m_max)
+        self._max_tier_tau_s = max(t.tau_s for t in self.tiers)
         self.trace_dir = trace_dir
         self.state_file = state_file
         self._clock_ns = clock_ns
@@ -489,26 +499,68 @@ class DynamicTeacherPacer:
             "next_burst_ns": next_burst_ns,
         }
 
+    def _read_snapshot_fast(self) -> dict[str, Any]:
+        """Lock-free read of global mmap state for fast admission eligibility checks."""
+        n_active, n_reg, backlog, ready, inflight = self._sum_worker_slots()
+        comp_seen = bool(self._read_i64(_OFF_COMPLETION_SEEN))
+        peak_reg = max(self._read_i64(_OFF_PEAK_REGISTERED), n_reg)
+        had_work = bool(self._read_i64(_OFF_STEP_HAD_WORK))
+        old_tier_idx = max(0, min(len(self.tiers) - 1, self._read_i64(_OFF_ACTIVE_TIER)))
+        computed_tier_idx, _, r = self._compute_tier_for_counts(n_active, comp_seen, peak_reg)
+        tier_idx = max(old_tier_idx, computed_tier_idx) if had_work else computed_tier_idx
+        tier = self.tiers[tier_idx]
+        m_max, d_eff, h_eff, m_min_eff, b_safe, safety_now = self._effective_controls(
+            tier_idx, tier, r, n_active, backlog
+        )
+        was_safety = bool(self._read_i64(_OFF_SAFETY_ACTIVE))
+        needs_header_sync = (tier_idx != old_tier_idx) or (safety_now != was_safety)
+        return {
+            "n_active": n_active,
+            "n_registered": n_reg,
+            "backlog_tokens": backlog,
+            "ready_tokens": ready,
+            "inflight_mid_tokens": inflight,
+            "r": r,
+            "tier_idx": tier_idx,
+            "m_max": m_max,
+            "d_eff": d_eff,
+            "h_eff": h_eff,
+            "m_min_eff": m_min_eff,
+            "b_safe": b_safe,
+            "safety_triggered": safety_now,
+            "burst_tokens_used": self._read_i64(_OFF_BURST_USED),
+            "needs_header_sync": needs_header_sync,
+        }
+
     def snapshot_global_state(self) -> dict[str, Any]:
+        self._sync_local_slot()
         with self._header_lock():
             return self._refresh_header_locked(self._clock_ns())
 
     def register_sequence(self, seq_id: str, state: StudentTokenState) -> None:
         prev_cb = getattr(state, "_on_change", None)
-
-        def _on_state_change() -> None:
-            if prev_cb is not None:
-                prev_cb()
-            self._sync_local_slot()
-
-        state._on_change = _on_state_change
-        self._local_seqs[seq_id] = _LocalSeqEntry(
+        entry = _LocalSeqEntry(
             seq_id=seq_id,
             state=state,
             scored_seq_len=0,
             in_flight_mid=False,
+            last_synced_resp_len=len(state.response_ids),
+            last_synced_done=bool(state.student_done),
             prev_on_change=prev_cb,
         )
+
+        def _on_state_change() -> None:
+            if prev_cb is not None:
+                prev_cb()
+            done = bool(state.student_done)
+            resp_len = len(state.response_ids)
+            if done != entry.last_synced_done or abs(resp_len - entry.last_synced_resp_len) >= _SYNC_RESP_STRIDE:
+                entry.last_synced_done = done
+                entry.last_synced_resp_len = resp_len
+                self._sync_local_slot()
+
+        state._on_change = _on_state_change
+        self._local_seqs[seq_id] = entry
         self._sync_local_slot()
         with self._header_lock():
             self._refresh_header_locked(self._clock_ns())
@@ -517,6 +569,8 @@ class DynamicTeacherPacer:
         entry = self._local_seqs.get(seq_id)
         if entry is not None:
             entry.scored_seq_len = max(entry.scored_seq_len, int(scored_seq_len))
+            entry.last_synced_resp_len = len(entry.state.response_ids)
+            entry.last_synced_done = bool(entry.state.student_done)
             self._sync_local_slot()
             with self._header_lock():
                 self._refresh_header_locked(self._clock_ns())
@@ -529,6 +583,8 @@ class DynamicTeacherPacer:
             self._sync_local_slot()
 
     def record_done_dispatch(self, new_tokens: int) -> None:
+        """Record an immediate priority-0 student_done dispatch and charge its GPU work to the mid-follow duty window."""
+        tok = max(0, int(new_tokens))
         now_ns = self._clock_ns()
         with self._header_lock():
             self._write_i64(_OFF_COMPLETION_SEEN, 1)
@@ -536,7 +592,38 @@ class DynamicTeacherPacer:
             off = self._tier_stat_offset(snap["tier_idx"])
             dwell, disp, toks, done_d = _TIER_STAT_STRUCT.unpack_from(self._mm, off)
             _TIER_STAT_STRUCT.pack_into(self._mm, off, dwell, disp, toks, done_d + 1)
-            self._write_i64(_OFF_DONE_TOKENS, self._read_i64(_OFF_DONE_TOKENS) + max(0, int(new_tokens)))
+            self._write_i64(_OFF_DONE_TOKENS, self._read_i64(_OFF_DONE_TOKENS) + tok)
+
+            d_eff = snap["d_eff"]
+            if self.charge_done_tokens and tok > 0 and 0.0 < d_eff < 1.0:
+                # Priority-0 student_done requests run unchunked up to _max_tier_m on the engine
+                m_exec = max(1, self._max_tier_m)
+                tau_exec_s = self._max_tier_tau_s
+                burst_start_ns = self._read_i64(_OFF_BURST_START_NS)
+                burst_used = self._read_i64(_OFF_BURST_USED)
+                next_burst_ns = self._read_i64(_OFF_NEXT_BURST_NS)
+                max_horizon_ns = now_ns + round(_MAX_DONE_COOLDOWN_HORIZON_S * 1e9)
+
+                if burst_used > 0 and (now_ns - burst_start_ns) >= self.burst_window_ns:
+                    cycle_ns = round((snap["tau_s"] * (burst_used / float(max(1, snap["m_max"]))) / d_eff) * 1e9)
+                    next_burst_ns = max(next_burst_ns, burst_start_ns + cycle_ns)
+                    burst_used = 0
+                    self._write_i64(_OFF_BURST_USED, 0)
+
+                if now_ns < next_burst_ns:
+                    add_ns = round((tau_exec_s * (tok / float(m_exec)) / d_eff) * 1e9)
+                    self._write_i64(_OFF_NEXT_BURST_NS, min(max_horizon_ns, next_burst_ns + add_ns))
+                else:
+                    if burst_used == 0:
+                        burst_start_ns = now_ns
+                        self._write_i64(_OFF_BURST_START_NS, burst_start_ns)
+                    total_used = burst_used + tok
+                    if total_used >= snap["m_max"]:
+                        cycle_ns = round((tau_exec_s * (total_used / float(m_exec)) / d_eff) * 1e9)
+                        self._write_i64(_OFF_NEXT_BURST_NS, min(max_horizon_ns, burst_start_ns + cycle_ns))
+                        self._write_i64(_OFF_BURST_USED, 0)
+                    else:
+                        self._write_i64(_OFF_BURST_USED, total_used)
 
     def unregister_sequence(self, seq_id: str) -> Optional[dict[str, Any]]:
         self._waiting_ready_tokens.pop(seq_id, None)
@@ -715,15 +802,27 @@ class DynamicTeacherPacer:
         yielded_for_larger = False
         try:
             while True:
-                self._sync_local_slot()
-                seq_len = len(state.snapshot())
+                seq_len = len(state.prompt_ids) + len(state.response_ids)
                 if state.student_done:
+                    self._sync_local_slot()
                     sub = follow_submit_len(seq_len, True, scored_seq_len)
                     if sub > scored_seq_len:
                         self.record_done_dispatch(sub - scored_seq_len)
                     return sub, True
 
-                snap = self.snapshot_global_state()
+                # Fast O(1) check: mid-follow never dispatches with fewer than 1 full KV block + 1 token
+                if seq_len - scored_seq_len < FOLLOW_KV_BLOCK_SIZE:
+                    self._waiting_ready_tokens.pop(seq_id, None)
+                    coalesce_since = None
+                    yielded_for_larger = False
+                    state.event.clear()
+                    if not state.student_done and (len(state.prompt_ids) + len(state.response_ids) - scored_seq_len) < FOLLOW_KV_BLOCK_SIZE:
+                        await state.event.wait()
+                    continue
+
+                snap = self._read_snapshot_fast()
+                if snap["needs_header_sync"]:
+                    snap = self.snapshot_global_state()
                 h_eff = snap["h_eff"]
                 m_min_eff = snap["m_min_eff"]
                 m_max = snap["m_max"]
@@ -734,8 +833,22 @@ class DynamicTeacherPacer:
                     self._waiting_ready_tokens.pop(seq_id, None)
                     coalesce_since = None
                     yielded_for_larger = False
-                    await self._wait_state_or_timeout(state, timeout_s=0.015)
+                    if h_eff <= FOLLOW_KV_BLOCK_SIZE:
+                        state.event.clear()
+                        if not state.student_done and follow_submit_len(
+                            len(state.prompt_ids) + len(state.response_ids), False, scored_seq_len, min_hop=h_eff
+                        ) <= scored_seq_len:
+                            await state.event.wait()
+                    else:
+                        await self._wait_state_or_timeout(state, timeout_s=0.035)
                     continue
+
+                # Sequence is eligible (>= h_eff): publish exact ready_tokens to this worker's mmap slot
+                entry = self._local_seqs.get(seq_id)
+                if entry is not None and entry.last_synced_resp_len != len(state.response_ids):
+                    entry.last_synced_resp_len = len(state.response_ids)
+                    self._sync_local_slot()
+                    snap = self._read_snapshot_fast()
 
                 self._waiting_ready_tokens[seq_id] = new_tokens
                 now_s = self._clock_ns() / 1e9
@@ -748,7 +861,7 @@ class DynamicTeacherPacer:
                     or snap["n_active"] <= 2
                 )
                 if not pool_ready:
-                    await self._wait_state_or_timeout(state, timeout_s=0.006)
+                    await self._wait_state_or_timeout(state, timeout_s=0.008)
                     continue
 
                 # Prefer larger ready hops on the same worker first when filling an M_max burst
