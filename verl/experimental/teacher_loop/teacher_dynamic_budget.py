@@ -647,11 +647,8 @@ class DynamicTeacherPacer:
 
             # Keep PP8 pipeline saturated (inflight_window * M_max) without flooding vLLM's internal
             # waiting queue with stale mid-follow hops that finished sequences would overtake.
-            if self.inflight_window > 0:
-                max_inflight = self.inflight_window * m_max
-                cur_inflight = snap["inflight_mid_tokens"]
-                if cur_inflight > 0 and cur_inflight + int(new_tokens) > max_inflight:
-                    return False, 0.004
+            if self.inflight_window > 0 and snap["inflight_mid_tokens"] >= self.inflight_window * m_max:
+                return False, 0.004
 
             if d_eff >= 1.0:
                 self._write_i64(_OFF_BURST_USED, 0)
