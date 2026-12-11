@@ -215,6 +215,12 @@ class vLLMColocateWorkerExtension:
         from verl.utils.green_context import install_vllm_green_hook
 
         install_vllm_green_hook()
+        if os.environ.get("FOPD_FUSED_KERNEL"):
+            from verl.experimental.teacher_loop.teacher_fused_kernels import (
+                install_teacher_fused_kernels_from_env,
+            )
+
+            install_teacher_fused_kernels_from_env()
         if os.environ.get("FOPD_VLLM_SLEEP_ASSERT_WARN") == "1":
             tolerate_vllm_sleep_memory_assert()
 
